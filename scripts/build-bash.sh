@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Cross-compile a static riscv64-linux-musl bash for the guest rootfs.
-# Output: vendors/bash-5.2/bash  (static rv64 ELF, stripped).
-#
-# args: <toolchain_dir> <vendor_dir>
 set -euo pipefail
 
 TC="${1:?usage: build-bash.sh <toolchain_dir> <vendor_dir>}"
@@ -14,11 +10,8 @@ SRC="$VENDOR/bash-$VER"
 export PATH="$TC/bin:$PATH"
 
 if [ ! -x "$SRC/bash" ]; then
-    [ -f "$VENDOR/bash-$VER.tar.gz" ] || curl -fsSLo "$VENDOR/bash-$VER.tar.gz" "$URL"
+    sh "$(dirname "$0")/fetch.sh" "$URL" "$VENDOR/bash-$VER.tar.gz"
     rm -rf "$SRC" && tar xzf "$VENDOR/bash-$VER.tar.gz" -C "$VENDOR"
-
-    # Cross-compile cache: skip bash's run-tests, use its bundled termcap (no
-    # ncurses), and credit musl with the strto*/etc. functions.
     cat > "$SRC/config.cache" <<'EOF'
 ac_cv_func_setvbuf_reversed=no
 ac_cv_func_strcoll_works=yes
@@ -53,10 +46,10 @@ EOF
     ( cd "$SRC" && ./configure --host=riscv64-linux-musl --without-bash-malloc \
         --enable-static-link --cache-file=config.cache \
         CC=riscv64-linux-musl-gcc CC_FOR_BUILD=cc CFLAGS="-Os" )
-    # bash ships its own strto* etc.; musl has them too -> first-definition wins.
     ( cd "$SRC" && make -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)" \
         STATIC_LD="-static -Wl,--allow-multiple-definition" )
     "$TC"/bin/riscv64-linux-musl-strip "$SRC/bash"
 fi
 
-echo "bash: $SRC/bash ($(du -h "$SRC/bash" | cut -f1), $(file "$SRC/bash" | grep -o 'RISC-V'))"
+file "$SRC/bash" | grep -q 'RISC-V' || { echo "bash: not RISC-V" >&2; exit 1; }
+echo "bash: $SRC/bash ($(du -h "$SRC/bash" | cut -f1))"

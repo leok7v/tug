@@ -34,6 +34,16 @@ extension View {
 
 }
 
+enum AppWindow {
+
+    @MainActor static func resize(_ size: String) -> String {
+        "no resize on iOS"
+    }
+
+    @MainActor static func quit() {}
+
+}
+
 enum FontMetrics {
 
     static func lineHeight(_ size: CGFloat) -> CGFloat {

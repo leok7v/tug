@@ -47,7 +47,10 @@ typedef struct {
      * The buffers must outlive the tug instance; the engine only reads them. */
     const uint8_t *bios,  *kernel, *initrd;
     int            bios_len, kernel_len, initrd_len;
+    long long      budget;
 } tug_settings;
+
+#define TUG_EXIT_BUDGET 2
 
 /* Create an engine from settings + host callbacks. Returns NULL on failure
  * (bad disk/share, missing payload). Does not start the VM. */

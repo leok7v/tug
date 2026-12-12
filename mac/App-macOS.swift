@@ -9,14 +9,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Power the guest off before we exit. Defer termination, run the (blocking)
     // shutdown off the main thread, then let the app quit.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let engine = Guest.current else { return .terminateNow }
-        // shutdown() blocks on the tug-run thread, which runs at .userInitiated, so
-        // wait at the same QoS (no priority inversion).
-        DispatchQueue.global(qos: .userInitiated).async {
-            engine.shutdown()
-            DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
+        var reply = NSApplication.TerminateReply.terminateNow
+        if let engine = Guest.current {
+            DispatchQueue.global(qos: .userInitiated).async {
+                engine.shutdown()
+                DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
+            }
+            reply = .terminateLater
         }
-        return .terminateLater
+        return reply
     }
 }
 
@@ -38,7 +39,7 @@ struct BoatSettingsView: View {
     var body: some View {
         Form {
             Picker("Guest architecture", selection: $guestArch) {
-                ForEach(GuestArch.allCases, id: \.rawValue) { Text($0.rawValue).tag($0.rawValue) }
+                ForEach(GuestArch.allCases, id: \.rawValue) { arch in Text(arch.rawValue).tag(arch.rawValue) }
             }
             .pickerStyle(.radioGroup)
             Text("RISC-V runs the TinyEMU interpreter (portable, the iOS/Android "

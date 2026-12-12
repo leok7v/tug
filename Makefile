@@ -13,15 +13,16 @@
 # Phase 4 — persistent Alpine apk userland on a virtio-block data disk:
 #   (alpine / disk / apkboot / embed-apk)
 #
-# Third-party sources are downloaded/cloned into ./vendors/ (gitignored). macOS
-# build portability for TinyEMU lives in ./compat/ shims; functional changes to
-# the emulator live as patches in ./patches/ (applied on extract) — rdtime,
-# fence.tso, rng-seed, rtc, timer. The guest-payload build needs a GNU userland
-# on macOS — run `make deps` once (Homebrew GNU tools).
+# The TinyEMU source is tracked in ./vendors/tinyemu, with our changes as
+# commits over the pristine 2019-12-21 release, and the stock disk image tarball
+# is tracked beside it. Every other third-party source is downloaded/cloned into
+# ./vendors/ (gitignored). macOS build portability for TinyEMU lives in
+# ./compat/ shims. The guest-payload build needs a GNU userland on macOS — run
+# `make deps` once (Homebrew GNU tools).
 #
-# NOTE: building our own *kernel* is deferred (see `make kernel` / docs/kernel.md).
-# The shipped 6.x kernel (Image-c2w) is placed in vendors/diskimage/ per that doc;
-# bbl64.bin comes from the stock diskimage tarball.
+# `make kernel` builds our 6.x riscv64 kernel (Image-c2w) into vendors/diskimage/
+# on a case-sensitive volume (see docs/kernel.md); bbl64.bin comes from the stock
+# diskimage tarball.
 
 .DEFAULT_GOAL := help
 
@@ -36,15 +37,12 @@ SHA  := shasum -a 256
 # ---------------------------------------------------------------------------
 # Milestone 0: TinyEMU + stock image
 # ---------------------------------------------------------------------------
-TINYEMU_VER := 2019-12-21
-TINYEMU_URL := https://bellard.org/tinyemu/tinyemu-$(TINYEMU_VER).tar.gz
-TINYEMU_SHA := be8351f2121819b3172fcedce5cb1826fa12c87da1b7ed98f269d3e802a05555
-TINYEMU_TGZ := $(VENDOR)/tinyemu-$(TINYEMU_VER).tar.gz
 TINYEMU_DIR := $(VENDOR)/tinyemu
+TINYEMU_SRC := $(wildcard $(TINYEMU_DIR)/*.c $(TINYEMU_DIR)/*.h \
+                 $(TINYEMU_DIR)/slirp/*.c $(TINYEMU_DIR)/slirp/*.h)
 TEMU        := $(TINYEMU_DIR)/temu
 
 IMAGE_VER := 2018-09-23
-IMAGE_URL := https://bellard.org/tinyemu/diskimage-linux-riscv-$(IMAGE_VER).tar.gz
 IMAGE_SHA := 808ecc1b32efdd76103172129b77b46002a616dff2270664207c291e4fde9e14
 IMAGE_TGZ := $(VENDOR)/diskimage-linux-riscv-$(IMAGE_VER).tar.gz
 IMAGE_DIR := $(VENDOR)/diskimage
@@ -123,7 +121,7 @@ MKE2FS  := mke2fs
 endif
 
 .PHONY: aarch64-toolchain kernel-arm64 alpine-arm64 initrd-arm64 disk-arm64 arm64 \
-        help deps vendors build \
+        help deps vendors build gate gate-terminal \
         toolchain headers rootfs boot6 orchestrator embed bash curl busyboxvi kernel \
         alpine disk disk-seeded apkboot embed-apk \
         clean distclean
@@ -132,8 +130,10 @@ help:
 	@echo "tug — minimalist RISC-V sandbox"
 	@echo
 	@echo "Milestone 0 — TinyEMU bring-up:"
-	@echo "  make vendors    download + checksum TinyEMU source and stock riscv64 image"
+	@echo "  make vendors    checksum + unpack the tracked stock riscv64 image"
 	@echo "  make build      compile headless temu ($(UNAME_S))"
+	@echo "  make gate       boot the stock image through ./tug and assert (the regression gate)"
+	@echo "  make gate-terminal  run the VT100 terminal of the app against its pinned output"
 	@echo
 	@echo "Milestone 1 — our guest payload:"
 	@echo "  make deps       (macOS) brew-install the GNU build userland"
@@ -146,7 +146,7 @@ help:
 	@echo "  make bash       cross-build static riscv64 bash for the guest shell"
 	@echo "  make curl       cross-build static riscv64 curl+mbedTLS (HTTPS) + CA bundle"
 	@echo "  make busyboxvi  cross-build static riscv64 busybox vi (replaces buggy toybox vi)"
-	@echo "  make kernel     (deferred) notes on building our own kernel"
+	@echo "  make kernel     build our riscv64 kernel (LINUX_RISCV_VER, default 7.3.8) after make toolchain"
 	@echo
 	@echo "apk / persistent Alpine userland:"
 	@echo "  make alpine     vendor the Alpine $(ALPINE_VER) riscv64 minirootfs (apk seed)"
@@ -164,32 +164,24 @@ help:
 # ---------------------------------------------------------------------------
 # Milestone 0 targets
 # ---------------------------------------------------------------------------
-vendors: $(TINYEMU_TGZ) $(IMAGE_TGZ)
-
-$(TINYEMU_TGZ):
-	@mkdir -p $(VENDOR)
-	$(CURL) -o $@ $(TINYEMU_URL)
-	@echo "$(TINYEMU_SHA)  $@" | $(SHA) -c -
-
-$(IMAGE_TGZ):
-	@mkdir -p $(VENDOR)
-	$(CURL) -o $@ $(IMAGE_URL)
-	@echo "$(IMAGE_SHA)  $@" | $(SHA) -c -
+vendors: $(IMAGE_DIR)/$(CFG)
 
 build: $(TEMU)
 
-$(TEMU): $(TINYEMU_TGZ) $(wildcard patches/tinyemu-*.patch)
-	rm -rf $(TINYEMU_DIR) && mkdir -p $(TINYEMU_DIR)
-	tar xzf $(TINYEMU_TGZ) -C $(TINYEMU_DIR) --strip-components=1
-	@for p in $(CURDIR)/patches/tinyemu-*.patch; do \
-	  echo "applying $$p"; patch -d $(TINYEMU_DIR) -p1 < "$$p" || exit 1; done
+$(TEMU): $(TINYEMU_SRC)
 	$(MAKE) -C $(TINYEMU_DIR) temu CC='$(TEMU_CC)' $(TEMU_CONFIG) EMU_LIBS='$(TEMU_LIBS)'
 	@echo "built: $(TEMU)"
 
 # Extract the stock diskimage tarball — kept solely for bbl64.bin (the BIOS our
 # 6.x boot uses); the stock 4.15 kernel + cfg come with it. NOT wiped on re-run
 # so a manually-built Image-c2w (docs/kernel.md) placed here is preserved.
+$(IMAGE_TGZ):
+	@mkdir -p $(VENDOR)
+	$(CURL) -o $@.part https://bellard.org/tinyemu/diskimage-linux-riscv-$(IMAGE_VER).tar.gz
+	mv $@.part $@
+
 $(IMAGE_DIR)/$(CFG): $(IMAGE_TGZ)
+	@echo "$(IMAGE_SHA)  $(IMAGE_TGZ)" | $(SHA) -c -
 	@mkdir -p $(IMAGE_DIR)
 	tar xzf $(IMAGE_TGZ) -C $(IMAGE_DIR) --strip-components=1
 	@touch $@   # tar restores 2018 mtimes; bump so make doesn't re-extract forever
@@ -202,7 +194,7 @@ $(IMAGE_DIR)/$(CFG): $(IMAGE_TGZ)
 # ---------------------------------------------------------------------------
 deps:
 ifeq ($(UNAME_S),Darwin)
-	brew install coreutils gnu-sed gawk bash findutils cpio make bison flex e2fsprogs wget
+	brew install coreutils gnu-sed gawk bash findutils cpio make bison flex e2fsprogs wget openssl
 	@echo "GNU build userland installed."
 else
 	@echo "Linux host: ensure build-essential, bison, flex, bc, libelf, e2fsprogs are installed."
@@ -245,8 +237,9 @@ $(INITRAMFS): $(TC_GCC) $(HEADERS)
 # Boot our OWN 6.x kernel (built per docs/kernel.md -> $(IMAGE_DIR)/Image-c2w) to
 # an interactive shell with config/tug-init. `make boot6 MODE=test` to assert.
 MODE ?= interactive
-boot6: $(TEMU) $(INITRAMFS) $(IMAGE_DIR)/$(CFG)
-	@TUG_BASH="$(CURDIR)/$(BASH_BIN)" TUG_CURL="$(CURDIR)/$(CURL_BIN)" TUG_CACERT="$(CURDIR)/$(CACERT)" bash scripts/boot6.sh "$(CURDIR)/$(TEMU)" "$(CURDIR)/$(IMAGE_DIR)" \
+boot6: $(TUG_BIN) $(INITRAMFS) $(IMAGE_DIR)/$(CFG) $(BASH_BIN) $(CURL_BIN) $(BUSYBOX_BIN)
+	@TUG_BASH="$(CURDIR)/$(BASH_BIN)" TUG_CURL="$(CURDIR)/$(CURL_BIN)" TUG_CACERT="$(CURDIR)/$(CACERT)" \
+	  TUG_BUSYBOX="$(CURDIR)/$(BUSYBOX_BIN)" bash scripts/boot6.sh "$(CURDIR)/$(TUG_BIN)" "$(CURDIR)/$(IMAGE_DIR)" \
 	  "$(CURDIR)/$(ROOTFS_DIR)/fs" "$(CURDIR)/config/tug-init" $(MODE)
 
 # Phase 2: a standalone pure-C orchestrator (src/tug.c) that drives the TinyEMU
@@ -264,6 +257,14 @@ $(TUG_BIN): $(TUG_SRC) $(TUG_HDR) $(TEMU)
 	  -D_GNU_SOURCE -DCONFIG_RISCV_MAX_XLEN=64 $(TUG_SRC) \
 	  `ls $(TINYEMU_DIR)/*.o | grep -v '/temu\.o$$'` $(TINYEMU_DIR)/slirp/*.o $(TEMU_LIBS) -o $@
 	@echo "built orchestrator: $@  (./tug -b <bbl> <Image> [initrd] to benchmark)"
+
+gate: $(TUG_BIN) $(IMAGE_DIR)/$(CFG)
+	@$(TEMU_CC) -I$(TINYEMU_DIR) -Isrc -DTUG_EMBEDDED -DCONFIG_SLIRP \
+	  -D_GNU_SOURCE -DCONFIG_RISCV_MAX_XLEN=64 -fsyntax-only $(TUG_SRC)
+	@sh scripts/gate.sh
+
+gate-terminal: $(TEMU)
+	@sh scripts/gate-terminal.sh
 
 # Self-contained build: bake bios + our 6.x kernel + an interactive rootfs into
 # the binary via .incbin (no external files) — the iOS-app-bundle shape.
@@ -305,7 +306,7 @@ $(EMBED_BIN): $(TUG_SRC) $(TUG_HDR) $(TEMU) $(INITRAMFS) config/tug-init $(BASH_
 	@mkdir -p generated
 	TUG_BASH="$(CURDIR)/$(BASH_BIN)" TUG_CURL="$(CURDIR)/$(CURL_BIN)" TUG_CACERT="$(CURDIR)/$(CACERT)" \
 	  TUG_BUSYBOX="$(CURDIR)/$(BUSYBOX_BIN)" \
-	  bash scripts/embed-gen.sh "$(CURDIR)/$(ROOTFS_DIR)/fs" "$(CURDIR)/config/tug-init" \
+	  sh scripts/embed-gen.sh "$(CURDIR)/$(ROOTFS_DIR)/fs" "$(CURDIR)/config/tug-init" \
 	  "$(CURDIR)/$(BBL_BIN)" "$(CURDIR)/$(KERNEL6)" "$(CURDIR)/$(EMBED_INITRD)" "$(CURDIR)/$(EMBED_S)"
 	$(TEMU_CC) -I$(TINYEMU_DIR) -Isrc -O2 -DTUG_EMBEDDED -DCONFIG_SLIRP -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE \
 	  -D_GNU_SOURCE -DCONFIG_RISCV_MAX_XLEN=64 $(TUG_SRC) $(EMBED_S) \
@@ -315,11 +316,11 @@ $(EMBED_BIN): $(TUG_SRC) $(TUG_HDR) $(TEMU) $(INITRAMFS) config/tug-init $(BASH_
 # Self-contained apk build: like `embed`, but bakes the Alpine seed + apk-init.
 # Run `make disk` once, then ./tug-embedded-apk auto-attaches ./tug-data.img.
 embed-apk: $(EMBED_APK_BIN)
-$(EMBED_APK_BIN): $(TUG_SRC) $(TUG_HDR) $(TEMU) $(INITRAMFS) config/tug-apk-init $(CURL_BIN) $(BUSYBOX_BIN) $(ALPINE_TGZ) $(BBL_BIN) $(KERNEL6)
+$(EMBED_APK_BIN): $(TUG_SRC) $(TUG_HDR) $(TEMU) $(INITRAMFS) config/tug-apk-init config/tug-beat $(CURL_BIN) $(BUSYBOX_BIN) $(ALPINE_TGZ) $(BBL_BIN) $(KERNEL6)
 	@mkdir -p generated
 	TUG_CURL="$(CURDIR)/$(CURL_BIN)" TUG_CACERT="$(CURDIR)/$(CACERT)" \
 	  TUG_BUSYBOX="$(CURDIR)/$(BUSYBOX_BIN)" TUG_ALPINE_SEED="$(CURDIR)/$(ALPINE_TGZ)" \
-	  bash scripts/embed-gen.sh "$(CURDIR)/$(ROOTFS_DIR)/fs" "$(CURDIR)/config/tug-apk-init" \
+	  sh scripts/embed-gen.sh "$(CURDIR)/$(ROOTFS_DIR)/fs" "$(CURDIR)/config/tug-apk-init" \
 	  "$(CURDIR)/$(BBL_BIN)" "$(CURDIR)/$(KERNEL6)" "$(CURDIR)/$(EMBED_APK_INITRD)" "$(CURDIR)/$(EMBED_APK_S)"
 	$(TEMU_CC) -I$(TINYEMU_DIR) -Isrc -O2 -DTUG_EMBEDDED -DCONFIG_SLIRP -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE \
 	  -D_GNU_SOURCE -DCONFIG_RISCV_MAX_XLEN=64 $(TUG_SRC) $(EMBED_APK_S) \
@@ -362,7 +363,7 @@ $(SEED_DISK): $(EMBED_APK_BIN)
 	truncate -s $(DISK_SIZE) $@
 	$(MKE2FS) -q -t ext4 -L tugdata -m 0 -i 65536 \
 	  -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 -F $@
-	bash scripts/seed-disk.sh "$(CURDIR)/$(EMBED_APK_BIN)" "$(CURDIR)/$@"
+	python3 scripts/seed-disk.py "$(CURDIR)/$(EMBED_APK_BIN)" "$(CURDIR)/$@"
 	@echo "seeded disk: $@  (on-disk `du -h $@ | cut -f1`)"
 
 # Boot the persistent Alpine guest: our 6.x kernel + a tiny initramfs that
@@ -371,18 +372,15 @@ $(SEED_DISK): $(EMBED_APK_BIN)
 # MODE=test runs a self-checking init (mounts, seeds, apk update, poweroff).
 # Boots via the tug orchestrator ($(TUG_BIN)) so the test exercises tug.c's own
 # virtio-block backend (the shipping path), not stock temu's.
-apkboot: $(TUG_BIN) $(INITRAMFS) $(ALPINE_TGZ) $(DATA_DISK) config/tug-apk-init
+apkboot: $(TUG_BIN) $(INITRAMFS) $(ALPINE_TGZ) $(DATA_DISK) config/tug-apk-init config/tug-beat
 	@TUG_CURL="$(CURDIR)/$(CURL_BIN)" TUG_CACERT="$(CURDIR)/$(CACERT)" \
 	  bash scripts/apkboot.sh "$(CURDIR)/$(TUG_BIN)" "$(CURDIR)/$(IMAGE_DIR)" \
 	  "$(CURDIR)/$(ROOTFS_DIR)/fs" "$(CURDIR)/config/tug-apk-init" \
 	  "$(CURDIR)/$(ALPINE_TGZ)" "$(CURDIR)/$(DATA_DISK)" $(MODE)
 
-kernel:
-	@echo "Rebuilding our 6.x kernel (Image-c2w) is a documented manual step:"
-	@echo "see docs/kernel.md. A native macOS kernel build hits open-ended"
-	@echo "host-tool issues (case-sensitivity, GNU make, elf.h, uuid_t, ...);"
-	@echo "the recipe handles them. The prebuilt Image-c2w already lives in"
-	@echo "vendors/diskimage/ and 'make boot6' / 'make embed' use it."
+kernel: $(KERNEL6)
+$(KERNEL6): $(TC_GCC) scripts/build-riscv-kernel.sh scripts/kernel-source.sh config/linux-riscv64.config
+	sh scripts/build-riscv-kernel.sh
 
 # ---------------------------------------------------------------------------
 # ARM64 (macOS / Apple Virtualization) — the macOS-only HVF backend payload.
@@ -413,7 +411,7 @@ $(KERNEL_ARM): $(AARCH64_CROSS)/bin/aarch64-linux-musl-gcc scripts/build-arm64-k
 
 # Alpine aarch64 apk initramfs (self-seeds /dev/vda + switch_root + essentials).
 initrd-arm64: $(INITRD_ARM)
-$(INITRD_ARM): scripts/build-arm64-initramfs.sh config/tug-apk-init $(ALPINE_ARM_TGZ)
+$(INITRD_ARM): scripts/build-arm64-initramfs.sh config/tug-apk-init config/tug-beat config/tug-winsize.c $(ALPINE_ARM_TGZ)
 	bash scripts/build-arm64-initramfs.sh "$(CURDIR)/$(ALPINE_ARM_TGZ)"
 
 # Empty ext4 data disk packed sparse (the guest fills it on first boot).
@@ -436,4 +434,4 @@ clean:
 	-$(MAKE) -C $(TINYEMU_DIR) clean 2>/dev/null || true
 
 distclean:
-	rm -rf $(VENDOR)
+	git clean -fdX $(VENDOR)

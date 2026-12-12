@@ -1,11 +1,13 @@
-# Building & booting our own Linux 6.x kernel on TinyEMU (native macOS, no Docker)
+# Building & booting our own Linux kernel on TinyEMU (native macOS, no Docker)
 
-This documents the proven recipe for building a modern Linux (6.1 LTS) riscv64
-kernel **natively on macOS arm64** and booting it on the vendored TinyEMU with our
-toybox rootfs. No Docker, no fork, no OpenSBI, no QEMU required.
+This documents the proven recipe for building a modern Linux (7.3.8 stable,
+6.1 LTS also works) riscv64 kernel **natively on macOS arm64** and booting it on
+the vendored TinyEMU with our toybox rootfs. No Docker, no fork, no OpenSBI, no
+QEMU required.
 
-The single emulator change needed is `patches/tinyemu-rdtime.patch` (applied
-automatically by `make build`); everything else is kernel-config + host-tool setup.
+Two emulator changes over the tracked TinyEMU source in `vendors/tinyemu` matter
+for a modern kernel: the rdtime commit, and the reserved-memory node for the
+firmware (needed from 6.4 on); everything else is kernel-config + host-tool setup.
 
 ## Why it didn't "just work", and the fix
 
@@ -14,64 +16,46 @@ automatically by `make build`); everything else is kernel-config + host-tool set
 - TinyEMU never implemented the unprivileged **`time` CSR (`rdtime`, `0xc01`)** —
   its own comment says *"the 'time' counter is usually emulated"* (by firmware).
   Linux 4.15 tolerated the trap; **6.x does not**, so musl userspace `rdtime`
-  faults → `SIGILL` → *"Attempted to kill init"*. `patches/tinyemu-rdtime.patch`
+  faults → `SIGILL` → *"Attempted to kill init"*. The rdtime commit
   adds the CSR (returns `insn_counter / RTC_FREQ_DIV`, matching the CLINT mtime).
 - Boot firmware: the **stock `bbl64.bin`** (from Bellard's disk image) works as-is.
+- bbl lives in the first 2 MB of RAM and never tells the kernel. 6.1 skips the
+  memory below its load address on its own; **7.x uses all of it**, so a large
+  write (any tmpfs file of 2 MB or more, e.g. the Alpine seed in the initramfs)
+  overwrote the firmware and hung the guest. TinyEMU now writes a
+  `/reserved-memory` node with `no-map` for `[0x80000000, kernel start)`.
 - Use a **full-ish kernel config** (container2wasm's), not a bare `allnoconfig`.
-
-## Prerequisites (one-time)
-
-```sh
-make deps          # Homebrew GNU userland (make, gnu-sed, gawk, bison, flex, …)
-make toolchain     # riscv64-linux-musl gcc (musl-cross-make)  [~20-40 min]
-make headers       # riscv kernel headers into the sysroot
-make rootfs        # toybox initramfs (also needed for the root fs)
-```
-
-The kernel build needs two extra macOS host fixes:
-
-1. **Case-sensitive filesystem.** The Linux tree has files differing only in case
-   (e.g. `xt_CONNMARK.h` vs `xt_connmark.h`) that collide on macOS's default
-   case-insensitive APFS. Build on a case-sensitive APFS volume/image:
-   ```sh
-   hdiutil create -size 8g -type SPARSE -fs 'Case-sensitive APFS' \
-     -volname tugbuild vendors/tugbuild.sparseimage
-   hdiutil attach vendors/tugbuild.sparseimage          # -> /Volumes/tugbuild
-   ```
-2. **Host-tool headers.** Kernel host tools `#include <elf.h>` (absent on macOS)
-   and clash with Darwin's `uuid_t`. We shim with `vendors/khostinc/` (an `elf.h`
-   copied from the musl sysroot + a builtin-based `byteswap.h`) and pass
-   `-D_UUID_T -D__GETHOSTUUID_H` (the upstream/bee-headers fix) via `HOSTCFLAGS`.
 
 ## Build the kernel
 
 ```sh
-TC=$PWD/vendors/toolchain
-GNU=/opt/homebrew/opt
-export PATH="$GNU/make/libexec/gnubin:$GNU/bison/bin:$GNU/flex/bin:\
-$GNU/coreutils/libexec/gnubin:$GNU/gnu-sed/libexec/gnubin:$GNU/gawk/libexec/gnubin:/opt/homebrew/bin:$PATH"
-
-# kernel source on the case-sensitive volume
-curl -fSLo /tmp/linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.1.176.tar.xz
-tar xf /tmp/linux.tar.xz -C /Volumes/tugbuild
-cd /Volumes/tugbuild/linux-6.1.176
-
-# host-tool shim
-mkdir -p "$OLDPWD/vendors/khostinc"
-cp "$TC/riscv64-linux-musl/include/elf.h" "$OLDPWD/vendors/khostinc/"
-printf '#pragma once\n#define bswap_16 __builtin_bswap16\n#define bswap_32 __builtin_bswap32\n#define bswap_64 __builtin_bswap64\n' > "$OLDPWD/vendors/khostinc/byteswap.h"
-
-# config: container2wasm's TinyEMU config + initrd support
-curl -fSLo .config https://raw.githubusercontent.com/ktock/container2wasm/main/config/tinyemu/linux_rv64_config
-printf 'CONFIG_BLK_DEV_INITRD=y\nCONFIG_RD_GZIP=y\n' >> .config
-make ARCH=riscv CROSS_COMPILE="$TC/bin/riscv64-linux-musl-" olddefconfig
-
-# build (the uuid_t / elf.h host-tool fix is in HOSTCFLAGS)
-make ARCH=riscv CROSS_COMPILE="$TC/bin/riscv64-linux-musl-" \
-  HOSTCFLAGS="-I$OLDPWD/vendors/khostinc -D_UUID_T -D__GETHOSTUUID_H" \
-  -j$(sysctl -n hw.ncpu) Image
-cp arch/riscv/boot/Image "$OLDPWD/vendors/diskimage/Image-c2w"
+make deps          # Homebrew GNU userland (make, gnu-sed, gawk, bison, flex, …)
+make kernel        # the toolchain [~20-40 min], then the kernel -> vendors/diskimage/Image-c2w
+make rootfs        # toybox initramfs (needs `make headers`, which it runs)
 ```
+
+`make kernel` runs `scripts/build-riscv-kernel.sh`. Set `LINUX_RISCV_VER` for a
+version other than 7.3.8 (6.1.176 builds and boots too); the major version
+picks the kernel.org directory. The script takes care of the macOS host fixes
+through `scripts/kernel-source.sh`, which the arm64 kernel build shares:
+
+1. **Case-sensitive filesystem.** The Linux tree has files differing only in case
+   (e.g. `xt_CONNMARK.h` vs `xt_connmark.h`) that collide on macOS's default
+   case-insensitive APFS. The source is unpacked on a 16 GB sparse
+   case-sensitive APFS image, `vendors/tugkbuild.sparseimage`, mounted at
+   `/Volumes/tugkbuild`. The image stays mounted after the build.
+2. **Host-tool headers.** Kernel host tools `#include <elf.h>` (absent on macOS)
+   and clash with Darwin's `uuid_t`. The script writes `khostinc/` in the source
+   tree (an `elf.h` copied from the musl sysroot, a builtin-based `byteswap.h`
+   and an `endian.h`) and passes `-D_UUID_T -D__GETHOSTUUID_H` via `HOSTCFLAGS`.
+3. **Linux-only host calls.** The 7.x `usr/gen_init_cpio.c` uses
+   `copy_file_range` and `O_LARGEFILE`. `compat/kernel-host/darwin-host.h`,
+   forced in with `-include`, defines `O_LARGEFILE` as 0 and a
+   `copy_file_range` that fails, so the tool falls back to read and write.
+
+The config is `config/linux-riscv64.config`, a copy of container2wasm's TinyEMU
+config (`config/tinyemu/linux_rv64_config`, fetched 2026-12-11), plus initrd
+support. It sets `CONFIG_RISCV_SBI_V01=y`, which the 2018 `bbl64.bin` needs.
 
 ## Boot it
 
@@ -86,7 +70,7 @@ initramfs:
   eth0: { driver: "user" } }
 ```
 
-`uname` inside the guest then reports `Linux ... 6.1.176 ... riscv64 Toybox`.
+`uname` inside the guest then reports `Linux ... 7.3.8 ... riscv64 Toybox`.
 
 **`virtio_net.napi_tx=false` is required** on 6.x: newer kernels default the NAPI
 TX path on, which mishandles TinyEMU's virtio-net notifications and triggers a
@@ -103,7 +87,5 @@ networking.)
 - **virtio-net** TX is fixed by `napi_tx=false`; full NAT connectivity to the
   outside is environment-dependent (host network / slirp), so verify on a real
   host.
-- This kernel build is not yet a `make` target (the case-sensitive volume + host
-  shims make it macOS-specific); the steps above are the authoritative recipe.
 - A freshly built `riscv-pk` bbl (container2wasm static-HTIF recipe) did not work
   in our hands (empty binary); the stock `bbl64.bin` is used instead.

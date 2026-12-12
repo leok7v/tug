@@ -1,0 +1,18 @@
+#!/bin/sh
+tty=/dev/console
+[ -c /dev/hvc0 ] && tty=/dev/hvc0
+ticks() {
+    awk '/^cpu /{print $2+$3+$4+$7+$8+$9, $5+$6}' /proc/stat
+}
+every=$(sed -n 's/.*tug\.beat=\([0-9][0-9]*\).*/\1/p' /proc/cmdline)
+before=$(ticks)
+while :; do
+    sleep "${every:-10}"
+    now=$(ticks)
+    cpu=$(echo "$before $now" | awk '{b=$3-$1; i=$4-$2;
+        printf "%d", (b + i > 0) ? 100 * b / (b + i) : 0}')
+    before=$now
+    printf '\033]7777;tug-beat up=%s cpu=%s%% load=%s\007' \
+        "$(cut -d' ' -f1 /proc/uptime)" "$cpu" \
+        "$(cut -d' ' -f1 /proc/loadavg)" > "$tty"
+done

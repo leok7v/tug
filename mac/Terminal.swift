@@ -16,22 +16,25 @@ enum TermColor: Equatable {
     }
 
     static func palette(_ i: Int) -> Color {
+        var result: Color
         if i < 16 {
             let base: [(Double, Double, Double)] = [
                 (0,0,0),(0.80,0.20,0.20),(0.20,0.73,0.20),(0.80,0.67,0.10),
                 (0.22,0.45,0.86),(0.75,0.30,0.75),(0.20,0.70,0.73),(0.80,0.80,0.80),
                 (0.42,0.42,0.42),(0.96,0.36,0.36),(0.40,0.90,0.40),(0.95,0.85,0.35),
                 (0.45,0.65,1.00),(0.92,0.52,0.92),(0.40,0.88,0.90),(1.00,1.00,1.00)]
-            let c = base[i]; return Color(red: c.0, green: c.1, blue: c.2)
-        }
-        if i < 232 {
+            let c = base[i]
+            result = Color(red: c.0, green: c.1, blue: c.2)
+        } else if i < 232 {
             let n = i - 16
             let r = n / 36, g = (n / 6) % 6, b = n % 6
             func lvl(_ v: Int) -> Double { v == 0 ? 0 : Double(55 + v*40)/255 }
-            return Color(red: lvl(r), green: lvl(g), blue: lvl(b))
+            result = Color(red: lvl(r), green: lvl(g), blue: lvl(b))
+        } else {
+            let v = Double(8 + (i - 232) * 10) / 255
+            result = Color(red: v, green: v, blue: v)
         }
-        let v = Double(8 + (i - 232) * 10) / 255
-        return Color(red: v, green: v, blue: v)
+        return result
     }
 }
 
@@ -140,20 +143,35 @@ final class Terminal {
         }
     }
 
-    private func decodeUTF8(_ b: UInt8) -> Unicode.Scalar? {
-        if u8rem == 0 {
-            if b < 0x80 { return Unicode.Scalar(b) }
-            if b & 0xE0 == 0xC0 { u8acc = UInt32(b & 0x1F); u8rem = 1; return nil }
-            if b & 0xF0 == 0xE0 { u8acc = UInt32(b & 0x0F); u8rem = 2; return nil }
-            if b & 0xF8 == 0xF0 { u8acc = UInt32(b & 0x07); u8rem = 3; return nil }
-            return Unicode.Scalar(0xFFFD)
+    private func utf8Lead(_ b: UInt8) -> Unicode.Scalar? {
+        var result: Unicode.Scalar? = nil
+        if b < 0x80 {
+            result = Unicode.Scalar(b)
+        } else if b & 0xE0 == 0xC0 {
+            u8acc = UInt32(b & 0x1F); u8rem = 1
+        } else if b & 0xF0 == 0xE0 {
+            u8acc = UInt32(b & 0x0F); u8rem = 2
+        } else if b & 0xF8 == 0xF0 {
+            u8acc = UInt32(b & 0x07); u8rem = 3
+        } else {
+            result = Unicode.Scalar(0xFFFD)
         }
-        guard b & 0xC0 == 0x80 else { u8rem = 0; return Unicode.Scalar(0xFFFD) }
-        u8acc = (u8acc << 6) | UInt32(b & 0x3F); u8rem -= 1
-        return u8rem == 0 ? (Unicode.Scalar(u8acc) ?? Unicode.Scalar(0xFFFD)) : nil
+        return result
     }
 
-    // MARK: ESC / CSI
+    private func decodeUTF8(_ b: UInt8) -> Unicode.Scalar? {
+        var result: Unicode.Scalar? = nil
+        if u8rem == 0 {
+            result = utf8Lead(b)
+        } else if b & 0xC0 != 0x80 {
+            u8rem = 0
+            result = Unicode.Scalar(0xFFFD)
+        } else {
+            u8acc = (u8acc << 6) | UInt32(b & 0x3F); u8rem -= 1
+            if u8rem == 0 { result = Unicode.Scalar(u8acc) ?? Unicode.Scalar(0xFFFD) }
+        }
+        return result
+    }
 
     private func escape(_ b: UInt8) {
         switch b {
@@ -257,25 +275,28 @@ final class Terminal {
         else if cursorRow > 0 { cursorRow -= 1 }
     }
 
+    private func keepInScrollback(_ n: Int) {
+        for r in 0..<n {
+            scrollback.append(grid[r])
+            if scrollback.count > maxScrollback { scrollback.removeFirst() }
+        }
+    }
+
     private func scrollUp(_ n: Int) {
         let n = min(n, scrollBot - scrollTop + 1)
-        guard n > 0 else { return }
-        // lines leaving the top of a full-screen primary scroll go to scrollback
-        if scrollTop == 0 && !onAlt {
-            for r in 0..<n {
-                scrollback.append(grid[r])
-                if scrollback.count > maxScrollback { scrollback.removeFirst() }
-            }
+        if n > 0 {
+            if scrollTop == 0 && !onAlt { keepInScrollback(n) }
+            grid.removeSubrange(scrollTop ..< scrollTop + n)
+            grid.insert(contentsOf: (0..<n).map { _ in Self.blankRow(cols, attrs) }, at: scrollBot - n + 1)
         }
-        grid.removeSubrange(scrollTop ..< scrollTop + n)
-        grid.insert(contentsOf: (0..<n).map { _ in Self.blankRow(cols, attrs) }, at: scrollBot - n + 1)
     }
 
     private func scrollDown(_ n: Int) {
         let n = min(n, scrollBot - scrollTop + 1)
-        guard n > 0 else { return }
-        grid.removeSubrange(scrollBot - n + 1 ... scrollBot)
-        grid.insert(contentsOf: (0..<n).map { _ in Self.blankRow(cols, attrs) }, at: scrollTop)
+        if n > 0 {
+            grid.removeSubrange(scrollBot - n + 1 ... scrollBot)
+            grid.insert(contentsOf: (0..<n).map { _ in Self.blankRow(cols, attrs) }, at: scrollTop)
+        }
     }
 
     private func putChar(_ s: Unicode.Scalar) {
@@ -309,30 +330,34 @@ final class Terminal {
 
     private func insertChars(_ n: Int) {
         let n = min(n, cols - cursorCol)
-        guard n > 0 else { return }
-        grid[cursorRow].removeSubrange(cols - n ..< cols)
-        grid[cursorRow].insert(contentsOf: Array(repeating: Self.blankCell(attrs), count: n), at: cursorCol)
+        if n > 0 {
+            grid[cursorRow].removeSubrange(cols - n ..< cols)
+            grid[cursorRow].insert(contentsOf: Array(repeating: Self.blankCell(attrs), count: n), at: cursorCol)
+        }
     }
 
     private func deleteChars(_ n: Int) {
         let n = min(n, cols - cursorCol)
-        guard n > 0 else { return }
-        grid[cursorRow].removeSubrange(cursorCol ..< cursorCol + n)
-        grid[cursorRow].append(contentsOf: Array(repeating: Self.blankCell(attrs), count: n))
+        if n > 0 {
+            grid[cursorRow].removeSubrange(cursorCol ..< cursorCol + n)
+            grid[cursorRow].append(contentsOf: Array(repeating: Self.blankCell(attrs), count: n))
+        }
     }
 
     private func insertLines(_ n: Int) {
-        guard cursorRow >= scrollTop, cursorRow <= scrollBot else { return }
-        let n = min(n, scrollBot - cursorRow + 1)
-        grid.removeSubrange(scrollBot - n + 1 ... scrollBot)
-        grid.insert(contentsOf: (0..<n).map { _ in Self.blankRow(cols, attrs) }, at: cursorRow)
+        if cursorRow >= scrollTop, cursorRow <= scrollBot {
+            let n = min(n, scrollBot - cursorRow + 1)
+            grid.removeSubrange(scrollBot - n + 1 ... scrollBot)
+            grid.insert(contentsOf: (0..<n).map { _ in Self.blankRow(cols, attrs) }, at: cursorRow)
+        }
     }
 
     private func deleteLines(_ n: Int) {
-        guard cursorRow >= scrollTop, cursorRow <= scrollBot else { return }
-        let n = min(n, scrollBot - cursorRow + 1)
-        grid.removeSubrange(cursorRow ..< cursorRow + n)
-        grid.insert(contentsOf: (0..<n).map { _ in Self.blankRow(cols, attrs) }, at: scrollBot - n + 1)
+        if cursorRow >= scrollTop, cursorRow <= scrollBot {
+            let n = min(n, scrollBot - cursorRow + 1)
+            grid.removeSubrange(cursorRow ..< cursorRow + n)
+            grid.insert(contentsOf: (0..<n).map { _ in Self.blankRow(cols, attrs) }, at: scrollBot - n + 1)
+        }
     }
 
     private func setScrollRegion() {
@@ -358,20 +383,22 @@ final class Terminal {
     }
 
     private func enterAlt(save: Bool) {
-        guard !onAlt else { return }
-        if save { savedRow = cursorRow; savedCol = cursorCol; savedAttrs = attrs }
-        altGrid = grid
-        grid = Self.blankGrid(cols, rows, attrs)
-        onAlt = true
-        scrollTop = 0; scrollBot = rows - 1
-        setCursor(row: 0, col: 0)
+        if !onAlt {
+            if save { savedRow = cursorRow; savedCol = cursorCol; savedAttrs = attrs }
+            altGrid = grid
+            grid = Self.blankGrid(cols, rows, attrs)
+            onAlt = true
+            scrollTop = 0; scrollBot = rows - 1
+            setCursor(row: 0, col: 0)
+        }
     }
 
     private func exitAlt(restore: Bool) {
-        guard onAlt, let g = altGrid else { return }
-        grid = g; altGrid = nil; onAlt = false
-        scrollTop = 0; scrollBot = rows - 1
-        if restore { cursorRow = savedRow; cursorCol = savedCol; attrs = savedAttrs; clampCursor() }
+        if onAlt, let g = altGrid {
+            grid = g; altGrid = nil; onAlt = false
+            scrollTop = 0; scrollBot = rows - 1
+            if restore { cursorRow = savedRow; cursorCol = savedCol; attrs = savedAttrs; clampCursor() }
+        }
     }
 
     private func deviceStatus(_ mode: Int) {
@@ -434,69 +461,76 @@ final class Terminal {
 
     func resize(cols newCols: Int, rows newRows: Int) {
         let nc = max(2, newCols), nr = max(2, newRows)
-        guard nc != cols || nr != rows else { return }
-        func gridFit(_ row: [Cell]) -> [Cell] {
-            if row.count == nc { return row }
-            if row.count > nc { return Array(row[0..<nc]) }
-            return row + Array(repeating: Self.blankCell(attrs), count: nc - row.count)
-        }
-        func keep(_ row: [Cell]) -> [Cell] {
-            row.count >= nc ? row : row + Array(repeating: Self.blankCell(attrs), count: nc - row.count)
-        }
-        if onAlt {
-            var g = Self.blankGrid(nc, nr, attrs)
-            for r in 0..<min(grid.count, nr) { g[r] = gridFit(grid[r]) }
-            grid = g
-            if let alt = altGrid {
-                var ag = Self.blankGrid(nc, nr, attrs)
-                for r in 0..<min(alt.count, nr) { ag[r] = gridFit(alt[r]) }
-                altGrid = ag
+        if nc != cols || nr != rows {
+            func gridFit(_ row: [Cell]) -> [Cell] {
+                if row.count == nc { return row }
+                if row.count > nc { return Array(row[0..<nc]) }
+                return row + Array(repeating: Self.blankCell(attrs), count: nc - row.count)
             }
-        } else {
-            let absCursor = scrollback.count + cursorRow
-            let all = scrollback + grid
-            let start = max(0, all.count - nr)
-            var g = all[start...].map(gridFit)
-            while g.count < nr { g.append(Self.blankRow(nc, attrs)) }
-            grid = g
-            scrollback = all[0..<start].map(keep)
-            if scrollback.count > maxScrollback {
-                scrollback.removeFirst(scrollback.count - maxScrollback)
+            func keep(_ row: [Cell]) -> [Cell] {
+                row.count >= nc ? row : row + Array(repeating: Self.blankCell(attrs), count: nc - row.count)
             }
-            cursorRow = max(0, min(nr - 1, absCursor - start))
+            if onAlt {
+                var g = Self.blankGrid(nc, nr, attrs)
+                for r in 0..<min(grid.count, nr) { g[r] = gridFit(grid[r]) }
+                grid = g
+                if let alt = altGrid {
+                    var ag = Self.blankGrid(nc, nr, attrs)
+                    for r in 0..<min(alt.count, nr) { ag[r] = gridFit(alt[r]) }
+                    altGrid = ag
+                }
+            } else {
+                let absCursor = scrollback.count + cursorRow
+                let all = scrollback + grid
+                let start = max(0, all.count - nr)
+                var g = all[start...].map(gridFit)
+                while g.count < nr { g.append(Self.blankRow(nc, attrs)) }
+                grid = g
+                scrollback = all[0..<start].map(keep)
+                if scrollback.count > maxScrollback {
+                    scrollback.removeFirst(scrollback.count - maxScrollback)
+                }
+                cursorRow = max(0, min(nr - 1, absCursor - start))
+            }
+            cols = nc; rows = nr
+            scrollTop = 0; scrollBot = nr - 1
+            cursorCol = min(cursorCol, nc - 1)
+            pendingWrap = false
+            version &+= 1
         }
-        cols = nc; rows = nr
-        scrollTop = 0; scrollBot = nr - 1
-        cursorCol = min(cursorCol, nc - 1)
-        pendingWrap = false
-        version &+= 1
     }
 
     var totalLines: Int { scrollback.count + grid.count }
 
     func lineCells(_ r: Int) -> [Cell] {
-        if r < 0 { return [] }
-        if r < scrollback.count { return scrollback[r] }
-        let g = r - scrollback.count
-        return g < grid.count ? grid[g] : []
+        var result: [Cell] = []
+        if r >= 0 && r < scrollback.count {
+            result = scrollback[r]
+        } else if r >= scrollback.count && r - scrollback.count < grid.count {
+            result = grid[r - scrollback.count]
+        }
+        return result
     }
 
     func bytes(for key: KeyInput) -> [UInt8] {
         let ss: UInt8 = appCursorKeys ? 0x4f : 0x5b // ESC O vs ESC [
+        var result: [UInt8] = []
         switch key {
-        case .text(let s): return Array(s.utf8)
-        case .enter:       return [0x0d]
-        case .backspace:   return [0x7f]
-        case .tab:         return [0x09]
-        case .esc:         return [0x1b]
-        case .up:          return [0x1b, ss, 0x41]
-        case .down:        return [0x1b, ss, 0x42]
-        case .right:       return [0x1b, ss, 0x43]
-        case .left:        return [0x1b, ss, 0x44]
+        case .text(let s): result = Array(s.utf8)
+        case .enter:       result = [0x0d]
+        case .backspace:   result = [0x7f]
+        case .tab:         result = [0x09]
+        case .esc:         result = [0x1b]
+        case .up:          result = [0x1b, ss, 0x41]
+        case .down:        result = [0x1b, ss, 0x42]
+        case .right:       result = [0x1b, ss, 0x43]
+        case .left:        result = [0x1b, ss, 0x44]
         case .ctrl(let ch):
-            guard let a = ch.uppercased().unicodeScalars.first?.value, a >= 0x40, a <= 0x5f else { return [] }
-            return [UInt8(a & 0x1f)]
+            if let a = ch.uppercased().unicodeScalars.first?.value, a >= 0x40, a <= 0x5f {
+                result = [UInt8(a & 0x1f)]
+            }
         }
+        return result
     }
 }
 
@@ -564,11 +598,11 @@ struct TerminalScreenView: View {
                                     .onEnded { _ in dragging = false }
                             )
                             .gesture(SpatialTapGesture(count: 2, coordinateSpace: .named("term"))
-                                .onEnded { console.selectWord(hit($0.location)) })
+                                .onEnded { tap in console.selectWord(hit(tap.location)) })
                             .gesture(SpatialTapGesture(count: 1, coordinateSpace: .named("term"))
                                 .onEnded { _ in console.selectClear() })
                             // shift-click to extend (macOS only; no-op on iOS)
-                            .shiftClickExtend(in: "term") { console.selectExtend(hit($0)) }
+                            .shiftClickExtend(in: "term") { point in console.selectExtend(hit(point)) }
                         }
                         .defaultScrollAnchor(.bottom)
                         .onChange(of: console.inputSeq) { _, _ in proxy.scrollTo("term_bottom", anchor: .bottom) }

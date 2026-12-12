@@ -101,9 +101,15 @@ export HOME=/root TERM=vt100 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/
 cd /root 2>/dev/null || cd /
 SH=/bin/ash; [ -x /bin/bash ] && SH=/bin/bash
 export SHELL="$SH"
+grep -q tug.beat /proc/cmdline && [ -x /usr/local/sbin/tug-beat ] && /usr/local/sbin/tug-beat &
 exec setsid -c <>/dev/console >&0 2>&1 "$SH" -l
 LOGIN
 chmod +x "$NEWROOT/sbin/tug-login"
+if [ -f /tug/tug-beat ]; then
+  mkdir -p "$NEWROOT/usr/local/sbin"
+  cp /tug/tug-beat "$NEWROOT/usr/local/sbin/tug-beat"
+  chmod +x "$NEWROOT/usr/local/sbin/tug-beat"
+fi
 
 # `essentials`: idempotent installer for the agentic dev toolchain set. Only adds
 # what's missing; `-c` checks, `-y` is non-interactive (for agents), or pass

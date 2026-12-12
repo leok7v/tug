@@ -1,25 +1,3 @@
-/*
- * tug_main.c — command-line front-end for the tug library (tug.h).
- *
- * Builds three binaries from one source:
- *   tug              external bbl/Image/initrd files on the command line
- *   tug-embedded     payload (.incbin) baked in (TUG_EMBEDDED)
- *   tug-embedded-apk same, with the Alpine apk seed baked in
- *
- * This owns everything host-terminal: raw tty, the Ctrl-A x / Ctrl-C escapes,
- * SIGWINCH, and turning argv into a tug_settings. The library does the VM.
- *
- * Usage: tug [-m MB] [-a cmdline] [-d disk.img] [-L hp:gp] [-S dir] [-b] <bbl.bin> <Image> [initrd.cpio.gz]
- *   -m MB        guest RAM in MiB (default 256)
- *   -a cmdline   kernel command line (default "console=hvc0 ...")
- *   -d disk.img  attach a raw image as virtio-block /dev/vda (persistent disk).
- *                For tug-embedded, defaults to "tug-data.img" next to the binary
- *                (or $TUG_DISK) when present; -d overrides; -d "" disables.
- *   -L hp:gp     forward host 127.0.0.1:hp -> guest:gp (TCP; repeatable). e.g.
- *                -L 2222:22 then `ssh -p 2222 root@127.0.0.1` (run `tug-sshd` in guest).
- *   -S dir       share host directory `dir` into the guest via 9p (tag "tugshare").
- *   -b           benchmark: report boot wall-time + peak RSS on exit (to stderr)
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,23 +45,22 @@ static void term_exit(void)
 static void term_init(void)
 {
     struct termios tty;
-    if (!isatty(0))
-        return;
-    memset(&tty, 0, sizeof(tty));
-    tcgetattr(0, &tty);
-    oldtty = tty;
-    old_fd0_flags = fcntl(0, F_GETFL);
-
-    tty.c_iflag &= ~(IGNBRK|BRKINT|PARMRK|ISTRIP|INLCR|IGNCR|ICRNL|IXON);
-    tty.c_oflag |= OPOST;
-    tty.c_lflag &= ~(ECHO|ECHONL|ICANON|IEXTEN|ISIG);
-    tty.c_cflag &= ~(CSIZE|PARENB);
-    tty.c_cflag |= CS8;
-    tty.c_cc[VMIN] = 1;
-    tty.c_cc[VTIME] = 0;
-    tcsetattr(0, TCSANOW, &tty);
-    tty_inited = 1;
-    atexit(term_exit);
+    if (isatty(0)) {
+        memset(&tty, 0, sizeof(tty));
+        tcgetattr(0, &tty);
+        oldtty = tty;
+        old_fd0_flags = fcntl(0, F_GETFL);
+        tty.c_iflag &= ~(IGNBRK|BRKINT|PARMRK|ISTRIP|INLCR|IGNCR|ICRNL|IXON);
+        tty.c_oflag |= OPOST;
+        tty.c_lflag &= ~(ECHO|ECHONL|ICANON|IEXTEN|ISIG);
+        tty.c_cflag &= ~(CSIZE|PARENB);
+        tty.c_cflag |= CS8;
+        tty.c_cc[VMIN] = 1;
+        tty.c_cc[VTIME] = 0;
+        tcsetattr(0, TCSANOW, &tty);
+        tty_inited = 1;
+        atexit(term_exit);
+    }
 }
 
 /* ------------------------------------------------------------ host callbacks */
@@ -91,12 +68,12 @@ static void term_init(void)
 static void on_console_out(void *ctx, const uint8_t *data, int len)
 {
     int off = 0;
+    ssize_t w = 1;
     (void)ctx;
-    while (off < len) {
-        ssize_t w = write(1, data + off, (size_t)(len - off));
-        if (w <= 0)
-            break;
-        off += (int)w;
+    while (off < len && w > 0) {
+        w = write(1, data + off, (size_t)(len - off));
+        if (w > 0)
+            off += (int)w;
     }
 }
 
@@ -114,6 +91,14 @@ static void on_exited(void *ctx, int status)
 
 static volatile sig_atomic_t g_winch   = 1;   /* apply size at startup */
 static volatile sig_atomic_t g_running = 1;
+
+struct key_filter {
+    int      escape;
+    int      ctrlc_count;
+    int      ctrlc_armed;
+    uint64_t ctrlc_last;
+    int      quit;
+};
 
 static uint64_t now_ms(void)
 {
@@ -135,66 +120,82 @@ static void apply_winsize(tug *t)
     tug_resize(t, w, h);
 }
 
-/* Reads stdin, applies the Ctrl-A x / Ctrl-C escapes, and feeds the rest to the
- * guest via tug_input. Polls with a timeout so SIGWINCH + g_running are seen. */
+static int key_filter_ctrlc(struct key_filter *f, uint8_t *out)
+{
+    uint64_t tm = now_ms();
+    if (tm - f->ctrlc_last > CTRLC_WINDOW_MS) {
+        f->ctrlc_count = 0;
+        f->ctrlc_armed = 0;
+    }
+    f->ctrlc_last = tm;
+    f->quit = f->ctrlc_armed;
+    if (!f->quit) {
+        out[0] = 3;
+        if (++f->ctrlc_count >= CTRLC_ARM_COUNT) {
+            fputs("\r\n[tug] guest not responding to Ctrl-C? "
+                  "press Ctrl-C again to quit tug (or Ctrl-A x).\r\n", stderr);
+            fflush(stderr);
+            f->ctrlc_armed = 1;
+        }
+    }
+    return f->quit ? 0 : 1;
+}
+
+static int key_filter_byte(struct key_filter *f, uint8_t ch, uint8_t *out)
+{
+    int emitted = 0;
+    if (f->escape) {
+        f->escape = 0;
+        f->quit = ch == 'x';
+        if (ch == 1) {
+            out[0] = 1;
+            emitted = 1;
+        }
+    } else if (ch == 1) {
+        f->escape = 1;
+    } else if (ch == 3) {
+        emitted = key_filter_ctrlc(f, out);
+    } else {
+        f->ctrlc_count = 0;
+        f->ctrlc_armed = 0;
+        out[0] = ch;
+        emitted = 1;
+    }
+    return emitted;
+}
+
+static int stdin_read(int fd, uint8_t *in, int size)
+{
+    fd_set rfds;
+    struct timeval tv = { 0, 100 * 1000 };
+    int ready, n;
+    FD_ZERO(&rfds);
+    if (fd >= 0) FD_SET(fd, &rfds);
+    ready = select(fd + 1, &rfds, NULL, NULL, &tv) > 0;
+    n = ready ? (int)read(fd, in, size) : 0;
+    return ready && n <= 0 ? -1 : n;
+}
+
 static void *reader_thread(void *arg)
 {
     tug *t = arg;
-    int esc_state = 0, ctrlc_count = 0, ctrlc_armed = 0;
-    uint64_t ctrlc_last = 0;
-
+    struct key_filter f = { 0 };
+    int fd = 0;
     while (g_running) {
-        fd_set rfds;
-        struct timeval tv = { 0, 100 * 1000 };
         uint8_t in[256], out[256];
         int n, i, j = 0;
-
         if (g_winch) { g_winch = 0; apply_winsize(t); }
-
-        FD_ZERO(&rfds); FD_SET(0, &rfds);
-        if (select(1, &rfds, NULL, NULL, &tv) <= 0)
-            continue;
-        n = read(0, in, sizeof(in));
-        if (n <= 0)
-            continue;
-
-        for (i = 0; i < n; i++) {
-            uint8_t ch = in[i];
-            if (esc_state) {
-                esc_state = 0;
-                if (ch == 'x') {
-                    fputs("\r\n[tug] terminated\r\n", stderr);
-                    g_running = 0; tug_stop(t);
-                    return NULL;
-                }
-                if (ch == 1) { out[j++] = 1; }   /* Ctrl-A Ctrl-A -> literal ^A */
-                continue;
-            }
-            if (ch == 1) {                       /* Ctrl-A: escape prefix */
-                esc_state = 1;
-            } else if (ch == 3) {                /* Ctrl-C */
-                uint64_t tm = now_ms();
-                if (tm - ctrlc_last > CTRLC_WINDOW_MS) { ctrlc_count = 0; ctrlc_armed = 0; }
-                ctrlc_last = tm;
-                if (ctrlc_armed) {
-                    fputs("\r\n[tug] terminated\r\n", stderr);
-                    g_running = 0; tug_stop(t);
-                    return NULL;
-                }
-                out[j++] = ch;                   /* deliver ^C to the guest */
-                if (++ctrlc_count >= CTRLC_ARM_COUNT) {
-                    fputs("\r\n[tug] guest not responding to Ctrl-C? "
-                          "press Ctrl-C again to quit tug (or Ctrl-A x).\r\n", stderr);
-                    fflush(stderr);
-                    ctrlc_armed = 1;
-                }
-            } else {
-                ctrlc_count = 0; ctrlc_armed = 0;
-                out[j++] = ch;
-            }
-        }
-        if (j > 0)
+        n = stdin_read(fd, in, sizeof(in));
+        if (n < 0) fd = -1;
+        for (i = 0; i < n && !f.quit; i++)
+            j += key_filter_byte(&f, in[i], out + j);
+        if (f.quit) {
+            fputs("\r\n[tug] terminated\r\n", stderr);
+            g_running = 0;
+            tug_stop(t);
+        } else if (j > 0) {
             tug_input(t, out, j);
+        }
     }
     return NULL;
 }
@@ -204,14 +205,21 @@ static void *reader_thread(void *arg)
 static uint8_t *load_file(const char *filename, int *plen)
 {
     FILE *f = fopen(filename, "rb");
-    uint8_t *buf;
-    long size;
-    if (!f) { fprintf(stderr, "tug: cannot open %s: %s\n", filename, strerror(errno)); exit(1); }
-    fseek(f, 0, SEEK_END); size = ftell(f); fseek(f, 0, SEEK_SET);
-    buf = malloc(size);
-    if (fread(buf, 1, size, f) != (size_t)size) { fprintf(stderr, "tug: read error %s\n", filename); exit(1); }
-    fclose(f);
-    *plen = (int)size;
+    uint8_t *buf = NULL;
+    if (!f) {
+        fprintf(stderr, "tug: cannot open %s: %s\n", filename, strerror(errno));
+    } else {
+        long size;
+        fseek(f, 0, SEEK_END); size = ftell(f); fseek(f, 0, SEEK_SET);
+        buf = size > 0 ? malloc(size) : NULL;
+        if (!buf || fread(buf, 1, size, f) != (size_t)size) {
+            fprintf(stderr, "tug: read error %s\n", filename);
+            free(buf);
+            buf = NULL;
+        }
+        fclose(f);
+        *plen = buf ? (int)size : 0;
+    }
     return buf;
 }
 
@@ -220,155 +228,207 @@ static int benchmark;
 
 static void report_stats(void)
 {
-    struct timespec now;
-    struct rusage ru;
-    double secs;
-    if (!benchmark)
-        return;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    secs = (now.tv_sec - t_start.tv_sec) + (now.tv_nsec - t_start.tv_nsec) / 1e9;
-    getrusage(RUSAGE_SELF, &ru);
+    if (benchmark) {
+        struct timespec now;
+        struct rusage ru;
+        double secs;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        secs = (now.tv_sec - t_start.tv_sec) + (now.tv_nsec - t_start.tv_nsec) / 1e9;
+        getrusage(RUSAGE_SELF, &ru);
 #if defined(__APPLE__)
-    double rss_mb = ru.ru_maxrss / (1024.0 * 1024.0);   /* bytes on Darwin */
+        double rss_mb = ru.ru_maxrss / (1024.0 * 1024.0);   /* bytes on Darwin */
 #else
-    double rss_mb = ru.ru_maxrss / 1024.0;              /* KiB on Linux */
+        double rss_mb = ru.ru_maxrss / 1024.0;              /* KiB on Linux */
 #endif
-    fprintf(stderr, "\n[tug] wall=%.3fs  peak_rss=%.1f MiB\n", secs, rss_mb);
+        fprintf(stderr, "\n[tug] wall=%.3fs  peak_rss=%.1f MiB\n", secs, rss_mb);
+    }
 }
 
 static const char *usage =
-    "usage: tug [-m MB] [-a cmdline] [-d disk.img] [-L hport:gport] [-S dir] [-b] bbl.bin Image [initrd]\n";
+    "usage: tug [-m MB] [-a cmdline] [-d disk.img] [-L hport:gport] [-S dir] [-b] [-c slices] bbl.bin Image [initrd]\n";
+
+static int forward_added(tug_settings *cfg, const char *arg)
+{
+    int hp = 0, gp = 0;
+    int valid = sscanf(arg, "%d:%d", &hp, &gp) == 2 && hp > 0 && gp > 0 &&
+                cfg->nforwards < 8;
+    if (valid) {
+        cfg->forwards[cfg->nforwards].host_port  = (uint16_t)hp;
+        cfg->forwards[cfg->nforwards].guest_port = (uint16_t)gp;
+        cfg->nforwards++;
+    } else {
+        fprintf(stderr, "tug: bad -L '%s' (want hostport:guestport)\n", arg);
+    }
+    return valid;
+}
+
+static int options_parsed(int argc, char **argv, tug_settings *cfg,
+                          const char **disk_arg)
+{
+    int valid = 1;
+    int c;
+    while (valid && (c = getopt(argc, argv, "m:a:d:L:S:bc:")) != -1) {
+        switch (c) {
+        case 'm': cfg->ram_mb = (int)strtoul(optarg, NULL, 0); break;
+        case 'c': cfg->budget = strtoll(optarg, NULL, 0); break;
+        case 'a': cfg->cmdline = optarg; break;
+        case 'd': *disk_arg = optarg; break;
+        case 'S': cfg->share_dir = optarg; break;
+        case 'L': valid = forward_added(cfg, optarg); break;
+        case 'b': benchmark = 1; break;
+        default:
+            fputs(usage, stderr);
+            valid = 0;
+        }
+    }
+    return valid;
+}
+
+#ifdef TUG_EMBEDDED
+static int payload_embedded(tug_settings *cfg)
+{
+    cfg->bios       = tug_bbl_start;
+    cfg->bios_len   = (int)(tug_bbl_end    - tug_bbl_start);
+    cfg->kernel     = tug_kernel_start;
+    cfg->kernel_len = (int)(tug_kernel_end - tug_kernel_start);
+    cfg->initrd     = tug_initrd_start;
+    cfg->initrd_len = (int)(tug_initrd_end - tug_initrd_start);
+    return 1;
+}
+
+static const char *disk_beside_binary(char *path, size_t size)
+{
+    const char *found = NULL;
+    char exe[4096];
+    ssize_t n = -1;
+#if defined(__APPLE__)
+    uint32_t sz = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &sz) == 0) n = (ssize_t)strlen(exe);
+#else
+    n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) exe[n] = '\0';
+#endif
+    if (n > 0) {
+        char *slash = strrchr(exe, '/');
+        size_t dirlen = slash ? (size_t)(slash - exe + 1) : 0;
+        snprintf(path, size, "%.*stug-data.img", (int)dirlen, exe);
+        if (access(path, F_OK) == 0)
+            found = path;
+    }
+    return found;
+}
+
+static const char *default_disk_path(char *beside, size_t size)
+{
+    const char *env = getenv("TUG_DISK");
+    return env && env[0] ? env : disk_beside_binary(beside, size);
+}
+#else
+static int payload_embedded(tug_settings *cfg)
+{
+    (void)cfg;
+    return 0;
+}
+
+static const char *default_disk_path(char *beside, size_t size)
+{
+    (void)beside; (void)size;
+    return NULL;
+}
+#endif
+
+static int payload_files_loaded(tug_settings *cfg, int nfiles, char **files)
+{
+    int len = 0;
+    cfg->bios = load_file(files[0], &len);
+    cfg->bios_len = len;
+    if (cfg->bios) {
+        cfg->kernel = load_file(files[1], &len);
+        cfg->kernel_len = len;
+    }
+    if (cfg->kernel && nfiles >= 3) {
+        cfg->initrd = load_file(files[2], &len);
+        cfg->initrd_len = len;
+    }
+    return cfg->bios && cfg->kernel && (nfiles < 3 || cfg->initrd);
+}
+
+static int payload_ready(tug_settings *cfg, int nfiles, char **files)
+{
+    int ready = nfiles == 0 && payload_embedded(cfg);
+    if (!ready && nfiles >= 2) {
+        ready = payload_files_loaded(cfg, nfiles, files);
+    } else if (!ready) {
+        fputs(usage, stderr);
+    }
+    return ready;
+}
+
+static const char *data_disk_path(const char *disk_arg, char *beside,
+                                  size_t size)
+{
+    const char *path = NULL;
+    if (!disk_arg) {
+        path = default_disk_path(beside, size);
+    } else if (disk_arg[0]) {
+        path = disk_arg;
+    }
+    return path;
+}
+
+static void winch_watched(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_winch;
+    sigaction(SIGWINCH, &sa, NULL);
+}
+
+static int guest_run(const tug_settings *cfg)
+{
+    tug_host host = { NULL, on_console_out, on_exited };
+    int rc = 1;
+    tug *t;
+    term_init();
+    t = tug_new(cfg, &host);
+    if (t) {
+        pthread_t reader;
+        winch_watched();
+        clock_gettime(CLOCK_MONOTONIC, &t_start);
+        pthread_create(&reader, NULL, reader_thread, t);
+        rc = tug_run(t);
+        g_running = 0;
+        pthread_join(reader, NULL);
+        tug_free(t);
+        term_exit();
+        report_stats();
+    } else {
+        term_exit();
+    }
+    return rc;
+}
 
 /* ------------------------------------------------------------------ main */
 
 int main(int argc, char **argv)
 {
+    char beside[4096];
     tug_settings cfg;
-    tug_host host;
-    tug *t;
-    char default_disk[4096];        /* must outlive tug_run: cfg.disk_path may point here */
-    const char *disk_path = NULL;
-    int disk_explicit = 0;
-    int c, len, rc;
-    pthread_t reader;
-
+    const char *disk_arg = NULL;
+    int rc = 1;
     memset(&cfg, 0, sizeof(cfg));
     cfg.ram_mb  = 256;
     cfg.cmdline = "console=hvc0 virtio_net.napi_tx=false";
-
-    while ((c = getopt(argc, argv, "m:a:d:L:S:b")) != -1) {
-        switch (c) {
-        case 'm': cfg.ram_mb = (int)strtoul(optarg, NULL, 0); break;
-        case 'a': cfg.cmdline = optarg; break;
-        case 'd': disk_path = optarg; disk_explicit = 1; break;
-        case 'S': cfg.share_dir = optarg; break;
-        case 'L': {
-            int hp = 0, gp = 0;
-            if (sscanf(optarg, "%d:%d", &hp, &gp) == 2 && hp > 0 && gp > 0
-                && cfg.nforwards < 8) {
-                cfg.forwards[cfg.nforwards].host_port  = (uint16_t)hp;
-                cfg.forwards[cfg.nforwards].guest_port = (uint16_t)gp;
-                cfg.nforwards++;
-            } else {
-                fprintf(stderr, "tug: bad -L '%s' (want hostport:guestport)\n", optarg);
-                return 1;
-            }
-            break;
-        }
-        case 'b': benchmark = 1; break;
-        default:
-            fputs(usage, stderr);
-            return 1;
-        }
+    if (options_parsed(argc, argv, &cfg, &disk_arg) &&
+        payload_ready(&cfg, argc - optind, argv + optind)) {
+        cfg.disk_path = data_disk_path(disk_arg, beside, sizeof(beside));
+        if (cfg.share_dir)
+            fprintf(stderr, "tug: sharing host dir %s as 9p (guest: mount -t 9p "
+                    "-o trans=virtio tugshare /mnt/share)\n", cfg.share_dir);
+        rc = guest_run(&cfg);
+        if (rc == TUG_EXIT_BUDGET)
+            fprintf(stderr, "\n[tug] budget of %lld slices spent, guest "
+                    "stopped\n", cfg.budget);
     }
-    int nfiles = argc - optind;
-
-#ifdef TUG_EMBEDDED
-    if (nfiles == 0) {
-        cfg.bios       = tug_bbl_start;    cfg.bios_len   = (int)(tug_bbl_end    - tug_bbl_start);
-        cfg.kernel     = tug_kernel_start; cfg.kernel_len = (int)(tug_kernel_end - tug_kernel_start);
-        cfg.initrd     = tug_initrd_start; cfg.initrd_len = (int)(tug_initrd_end - tug_initrd_start);
-    } else
-#endif
-    if (nfiles >= 2) {
-        cfg.bios   = load_file(argv[optind],   &len); cfg.bios_len   = len;
-        cfg.kernel = load_file(argv[optind+1], &len); cfg.kernel_len = len;
-        if (nfiles >= 3) {
-            cfg.initrd = load_file(argv[optind+2], &len);
-            cfg.initrd_len = len;
-        }
-    } else {
-        fputs(usage, stderr);
-        return 1;
-    }
-
-    /* Persistent data disk: explicit -d wins; for tug-embedded fall back to
-     * $TUG_DISK or "tug-data.img" beside the binary when it exists. -d "" off. */
-    if (disk_explicit) {
-        cfg.disk_path = (disk_path && disk_path[0]) ? disk_path : NULL;
-    } else {
-#ifdef TUG_EMBEDDED
-        const char *env = getenv("TUG_DISK");
-        if (env && env[0]) {
-            cfg.disk_path = env;
-        } else {
-            char exe[4096];
-            ssize_t n = -1;
-#if defined(__APPLE__)
-            uint32_t sz = sizeof(exe);
-            if (_NSGetExecutablePath(exe, &sz) == 0) n = (ssize_t)strlen(exe);
-#else
-            n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-            if (n > 0) exe[n] = '\0';
-#endif
-            if (n > 0) {
-                char *slash = strrchr(exe, '/');
-                size_t dirlen = slash ? (size_t)(slash - exe + 1) : 0;
-                snprintf(default_disk, sizeof(default_disk),
-                         "%.*stug-data.img", (int)dirlen, exe);
-                if (access(default_disk, F_OK) == 0)
-                    cfg.disk_path = default_disk;
-            }
-        }
-#endif
-    }
-
-    if (cfg.share_dir)
-        fprintf(stderr, "tug: sharing host dir %s as 9p (guest: mount -t 9p "
-                "-o trans=virtio tugshare /mnt/share)\n", cfg.share_dir);
-
-    term_init();
-
-    host.ctx = NULL;
-    host.console_out = on_console_out;
-    host.exited = on_exited;
-
-    t = tug_new(&cfg, &host);
-    if (!t) {
-        term_exit();
-        return 1;
-    }
-
-    /* SIGWINCH -> re-read terminal size in the reader thread */
-    {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = on_winch;
-        sigaction(SIGWINCH, &sa, NULL);
-    }
-
-    if (benchmark) {
-        clock_gettime(CLOCK_MONOTONIC, &t_start);
-        atexit(report_stats);
-    }
-
-    pthread_create(&reader, NULL, reader_thread, t);
-    rc = tug_run(t);          /* blocks until guest power-off or Ctrl escape */
-    g_running = 0;
-    pthread_join(reader, NULL);
-
-    tug_free(t);
-    term_exit();
-    report_stats();
     return rc;
 }

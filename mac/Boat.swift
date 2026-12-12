@@ -24,16 +24,22 @@ enum GuestArch: String, CaseIterable, Sendable {
     case arm64 = "ARM64"
 
     static var defaultForPlatform: GuestArch {
+        var result = GuestArch.riscv
         #if os(macOS)
-        return .arm64
-        #else
-        return .riscv
+        result = .arm64
         #endif
+        return result
+    }
+
+    static func named(_ name: String) -> GuestArch? {
+        let wanted = name.lowercased()
+        return allCases.first(where: { arch in
+            arch.rawValue.lowercased().replacingOccurrences(of: "-", with: "") ==
+                wanted.replacingOccurrences(of: "-", with: "")
+        })
     }
 
 }
-
-// MARK: - Console (VT100 terminal + the real tug engine)
 
 @MainActor @Observable
 final class Console {
@@ -42,39 +48,56 @@ final class Console {
     private var engine: (any Session)?
 
     private(set) var inputSeq = 0
-    private var generation = 0
+    private(set) var generation = 0
 
-    init() { terminal.feedString("[tug] booting…\r\n") }
+    init() {
+        Diag.shared.note("args", Knobs.arguments.dropFirst().joined(separator: " "))
+        terminal.feedString("[tug] booting…\r\n")
+    }
 
     func start() {
-        guard engine == nil else { return }
-        let gen = generation
-        let arch = GuestArch(rawValue: UserDefaults.standard.string(forKey: "guestArch") ?? "") ?? .defaultForPlatform
-        terminal.respond = { [weak self] bytes in self?.engine?.input(bytes) }
-        let e = makeGuestSession(arch,
-            onOutput: { [weak self] bytes in
-                Task { @MainActor in guard let s = self, s.generation == gen else { return }; s.terminal.feed(bytes) }
-            },
-            onExit: { [weak self] status in
-                Task { @MainActor in
-                    guard let s = self, s.generation == gen else { return }
-                    s.terminal.feedString("\r\n[tug] guest powered off (status \(status))\r\n")
-                }
-            })
-        engine = e
-        e.start()
+        if engine == nil {
+            let gen = generation
+            let stored = GuestArch(rawValue: UserDefaults.standard.string(forKey: "guestArch") ?? "")
+            let arch = (gen == 0 ? Knobs.guest : nil) ?? stored ?? .defaultForPlatform
+            Diag.shared.note("guest", "start \(arch.rawValue) generation \(gen)")
+            terminal.respond = { [weak self] bytes in self?.engine?.input(bytes) }
+            let e = makeGuestSession(arch,
+                onOutput: { [weak self] bytes in
+                    Task { @MainActor in
+                        if let s = self, s.generation == gen {
+                            Diag.shared.output(bytes)
+                            s.terminal.feed(bytes)
+                        }
+                    }
+                },
+                onExit: { [weak self] status in
+                    Task { @MainActor in
+                        Diag.shared.note("guest", "exit status \(status) generation \(gen)")
+                        if let s = self, s.generation == gen {
+                            s.terminal.feedString("\r\n[tug] guest powered off (status \(status))\r\n")
+                        }
+                    }
+                })
+            engine = e
+            e.start()
+        }
     }
 
     func restart() {
+        Diag.shared.note("guest", "restart from generation \(generation)")
         generation &+= 1
         let old = engine
         engine = nil
         terminal.reset()
         terminal.feedString("[tug] switching backend…\r\n")
-        guard let old else { start(); return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            old.shutdown()
-            DispatchQueue.main.async { [weak self] in self?.start() }
+        if let old {
+            DispatchQueue.global(qos: .userInitiated).async {
+                old.shutdown()
+                DispatchQueue.main.async { [weak self] in self?.start() }
+            }
+        } else {
+            start()
         }
     }
 
@@ -92,9 +115,12 @@ final class Console {
     private(set) var selFocus: GridPoint?
 
     var selectionRange: (lo: GridPoint, hi: GridPoint)? {
-        guard let a = selAnchor, let f = selFocus, a != f else { return nil }
-        let before = a.row < f.row || (a.row == f.row && a.col <= f.col)
-        return before ? (a, f) : (f, a)
+        var result: (lo: GridPoint, hi: GridPoint)? = nil
+        if let a = selAnchor, let f = selFocus, a != f {
+            let before = a.row < f.row || (a.row == f.row && a.col <= f.col)
+            result = before ? (a, f) : (f, a)
+        }
+        return result
     }
 
     func selectBegin(_ p: GridPoint) { selAnchor = p; selFocus = p }
@@ -103,38 +129,45 @@ final class Console {
 
     func selectWord(_ p: GridPoint) {
         let cells = terminal.lineCells(p.row)
-        guard !cells.isEmpty else { selectClear(); return }
-        let col = min(p.col, cells.count - 1)
         func word(_ c: Cell) -> Bool { c.scalar != " " }
-        guard word(cells[col]) else {            // on a space: select just it
-            selAnchor = GridPoint(row: p.row, col: col)
-            selFocus  = GridPoint(row: p.row, col: col + 1); return
+        if cells.isEmpty {
+            selectClear()
+        } else {
+            let col = min(p.col, cells.count - 1)
+            var s = col
+            var e = col
+            if word(cells[col]) {
+                while s > 0, word(cells[s - 1]) { s -= 1 }
+                while e + 1 < cells.count, word(cells[e + 1]) { e += 1 }
+            }
+            selAnchor = GridPoint(row: p.row, col: s)
+            selFocus  = GridPoint(row: p.row, col: e + 1)
         }
-        var s = col; while s > 0, word(cells[s - 1]) { s -= 1 }
-        var e = col; while e + 1 < cells.count, word(cells[e + 1]) { e += 1 }
-        selAnchor = GridPoint(row: p.row, col: s)
-        selFocus  = GridPoint(row: p.row, col: e + 1)
     }
 
     func selectedCols(row r: Int) -> Range<Int>? {
-        guard let (lo, hi) = selectionRange, r >= lo.row, r <= hi.row else { return nil }
-        let w = terminal.lineCells(r).count
-        let s = (r == lo.row) ? lo.col : 0
-        let e = (r == hi.row) ? hi.col : w
-        return s < e ? s..<e : nil
+        var result: Range<Int>? = nil
+        if let (lo, hi) = selectionRange, r >= lo.row, r <= hi.row {
+            let w = terminal.lineCells(r).count
+            let s = (r == lo.row) ? lo.col : 0
+            let e = (r == hi.row) ? hi.col : w
+            if s < e { result = s..<e }
+        }
+        return result
     }
 
     func selectedText() -> String {
-        guard let (lo, hi) = selectionRange else { return "" }
         var lines: [String] = []
-        for r in lo.row...hi.row {
-            let cells = terminal.lineCells(r)
-            let s = (r == lo.row) ? lo.col : 0
-            let e = (r == hi.row) ? hi.col : cells.count
-            var line = ""
-            for c in max(0, s)..<min(e, cells.count) { line.append(Character(cells[c].scalar)) }
-            while line.hasSuffix(" ") { line.removeLast() }
-            lines.append(line)
+        if let (lo, hi) = selectionRange {
+            for r in lo.row...hi.row {
+                let cells = terminal.lineCells(r)
+                let s = (r == lo.row) ? lo.col : 0
+                let e = (r == hi.row) ? hi.col : cells.count
+                var line = ""
+                for c in max(0, s)..<min(e, cells.count) { line.append(Character(cells[c].scalar)) }
+                while line.hasSuffix(" ") { line.removeLast() }
+                lines.append(line)
+            }
         }
         return lines.joined(separator: "\n")
     }
@@ -145,10 +178,11 @@ final class Console {
     }
 
     func paste() {
-        guard let s = Pasteboard.string, !s.isEmpty else { return }
-        let cr = s.replacingOccurrences(of: "\r\n", with: "\r").replacingOccurrences(of: "\n", with: "\r")
-        inputSeq &+= 1
-        engine?.input(Array(cr.utf8))
+        if let s = Pasteboard.string, !s.isEmpty {
+            let cr = s.replacingOccurrences(of: "\r\n", with: "\r").replacingOccurrences(of: "\n", with: "\r")
+            inputSeq &+= 1
+            engine?.input(Array(cr.utf8))
+        }
     }
 }
 
@@ -159,6 +193,8 @@ final class TugEngine: Session, @unchecked Sendable {
     private var thread: Thread?
     private let finished = DispatchSemaphore(value: 0) // signaled when tug_run returns
     private var didShutdown = false
+    private var diskPath: UnsafeMutablePointer<CChar>?
+    private let cmdline = strdup("console=hvc0 virtio_net.napi_tx=false" + Knobs.beat)
     private let onOutput: @Sendable ([UInt8]) -> Void
     private let onExit: @Sendable (Int32) -> Void
 
@@ -169,13 +205,21 @@ final class TugEngine: Session, @unchecked Sendable {
     }
 
     func start() {
-        guard let bios   = loadResource("bios",   "bin"),
-              let kernel = loadResource("kernel", "bin"),
-              let initrd = loadResource("initrd", "cgz") else {
-            onOutput(Array("[tug] error: bundled payload missing\r\n".utf8)); return
+        if let bios   = loadResource("bios",   "bin"),
+           let kernel = loadResource("kernel", "bin"),
+           let initrd = loadResource("initrd", "cgz") {
+            boot(bios, kernel, initrd)
+        } else {
+            onOutput(Array("[tug] error: bundled payload missing\r\n".utf8))
         }
-        let diskPath = DiskStore.dataDiskPath()
-        if diskPath == nil {
+    }
+
+    private func boot(_ bios: UnsafeMutableBufferPointer<UInt8>,
+                      _ kernel: UnsafeMutableBufferPointer<UInt8>,
+                      _ initrd: UnsafeMutableBufferPointer<UInt8>) {
+        if let path = DiskStore.dataDiskPath() {
+            diskPath = strdup(path)
+        } else {
             onOutput(Array("[tug] warning: data disk unavailable — apk won't persist\r\n".utf8))
         }
         var settings = tug_settings()
@@ -183,35 +227,39 @@ final class TugEngine: Session, @unchecked Sendable {
         settings.bios   = UnsafePointer(bios.baseAddress);   settings.bios_len   = Int32(bios.count)
         settings.kernel = UnsafePointer(kernel.baseAddress); settings.kernel_len = Int32(kernel.count)
         settings.initrd = UnsafePointer(initrd.baseAddress); settings.initrd_len = Int32(initrd.count)
+        settings.disk_path = UnsafePointer(diskPath)
+        settings.cmdline = UnsafePointer(cmdline)
         var host = tug_host()
-        host.ctx = Unmanaged.passRetained(self).toOpaque()
+        host.ctx = Unmanaged.passUnretained(self).toOpaque()
         host.console_out = { ctx, data, len in
-            guard let ctx, let data, len > 0 else { return }
-            let me = Unmanaged<TugEngine>.fromOpaque(ctx).takeUnretainedValue()
-            me.onOutput(Array(UnsafeBufferPointer(start: data, count: Int(len))))
-        }
-        host.exited = { ctx, status in
-            guard let ctx else { return }
-            let me = Unmanaged<TugEngine>.fromOpaque(ctx).takeUnretainedValue()
-            me.onExit(status)
-        }
-        func makeEngine() -> OpaquePointer? {
-            withUnsafePointer(to: &settings) { sp in
-                withUnsafePointer(to: &host) { hp in tug_new(sp, hp) }
+            if let ctx, let data, len > 0 {
+                let me = Unmanaged<TugEngine>.fromOpaque(ctx).takeUnretainedValue()
+                me.onOutput(Array(UnsafeBufferPointer(start: data, count: Int(len))))
             }
         }
-        if let dp = diskPath {
-            handle = dp.withCString { c in settings.disk_path = c; return makeEngine() }
-        } else {
-            handle = makeEngine()
+        host.exited = { ctx, status in
+            if let ctx {
+                let me = Unmanaged<TugEngine>.fromOpaque(ctx).takeUnretainedValue()
+                me.onExit(status)
+            }
         }
-        guard handle != nil else { onOutput(Array("[tug] error: tug_new failed\r\n".utf8)); return }
+        handle = withUnsafePointer(to: &settings) { sp in
+            withUnsafePointer(to: &host) { hp in tug_new(sp, hp) }
+        }
+        if handle != nil {
+            run()
+        } else {
+            onOutput(Array("[tug] error: tug_new failed\r\n".utf8))
+        }
+    }
 
+    private func run() {
         Guest.current = self
         let t = Thread { [weak self] in
-            guard let self, let h = self.handle else { return }
-            _ = tug_run(h)        // blocks until guest power-off / stop
-            self.finished.signal()
+            if let self, let h = self.handle {
+                _ = tug_run(h)
+                self.finished.signal()
+            }
         }
         t.name = "tug-run"
         t.stackSize = 8 << 20
@@ -221,36 +269,51 @@ final class TugEngine: Session, @unchecked Sendable {
     }
 
     func input(_ bytes: [UInt8]) {
-        guard let h = handle, !bytes.isEmpty else { return }
-        bytes.withUnsafeBufferPointer { tug_input(h, $0.baseAddress, Int32($0.count)) }
+        if let h = handle, !bytes.isEmpty {
+            bytes.withUnsafeBufferPointer { buffer in
+                tug_input(h, buffer.baseAddress, Int32(buffer.count))
+            }
+        }
     }
 
     func shutdown(timeout: TimeInterval = 6) {
-        guard let h = handle, !didShutdown else { return }
-        didShutdown = true
-        input(Array("poweroff -f\n".utf8))
-        if finished.wait(timeout: .now() + timeout) == .timedOut {
-            tug_stop(h)
-            _ = finished.wait(timeout: .now() + 1.5)
+        if let h = handle, !didShutdown {
+            didShutdown = true
+            input(Array("poweroff -f\n".utf8))
+            let ended = finished.wait(timeout: .now() + timeout) == .success ||
+                        stopEnded(h)
+            if ended {
+                tug_free(h)
+                handle = nil
+                free(diskPath)
+                diskPath = nil
+                for blob in blobs { blob.deallocate() }
+                blobs = []
+            }
         }
-        tug_free(h)               // fsync + close the data disk
-        handle = nil
+    }
+
+    private func stopEnded(_ h: OpaquePointer) -> Bool {
+        tug_stop(h)
+        return finished.wait(timeout: .now() + 1.5) == .success
     }
 
     func resize(cols: Int, rows: Int) {
-        guard let h = handle else { return }
-        tug_resize(h, Int32(cols), Int32(rows))
+        if let h = handle { tug_resize(h, Int32(cols), Int32(rows)) }
     }
 
     func stop() { if let h = handle { tug_stop(h) } }
 
     private func loadResource(_ name: String, _ ext: String) -> UnsafeMutableBufferPointer<UInt8>? {
-        guard let url = Bundle.main.url(forResource: name, withExtension: ext),
-              let data = try? Data(contentsOf: url) else { return nil }
-        let buf = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: data.count)
-        _ = data.copyBytes(to: buf)
-        blobs.append(buf)
-        return buf
+        var result: UnsafeMutableBufferPointer<UInt8>? = nil
+        if let url = Bundle.main.url(forResource: name, withExtension: ext),
+           let data = try? Data(contentsOf: url) {
+            let buf = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: data.count)
+            _ = data.copyBytes(to: buf)
+            blobs.append(buf)
+            result = buf
+        }
+        return result
     }
 }
 
@@ -261,44 +324,72 @@ enum DiskStore {
     static func dataDiskPath(resource: String = "data",
                              filename: String = "tug-data.img") -> String? {
         let fm = FileManager.default
-        guard let docs = try? fm.url(for: .documentDirectory, in: .userDomainMask,
-                                     appropriateFor: nil, create: true) else { return nil }
-        let dst = docs.appendingPathComponent(filename)
-        if fm.fileExists(atPath: dst.path) { return dst.path }
-        guard let src = Bundle.main.url(forResource: resource, withExtension: "sparse") else { return nil }
-        do { try expand(from: src, to: dst); return dst.path }
-        catch { try? fm.removeItem(at: dst); return nil }
+        var result: String? = nil
+        if let docs = try? fm.url(for: .documentDirectory, in: .userDomainMask,
+                                  appropriateFor: nil, create: true) {
+            let dst = docs.appendingPathComponent(filename)
+            if fm.fileExists(atPath: dst.path) {
+                result = dst.path
+            } else if let src = Bundle.main.url(forResource: resource, withExtension: "sparse") {
+                do {
+                    try expand(from: src, to: dst)
+                    result = dst.path
+                } catch {
+                    try? fm.removeItem(at: dst)
+                }
+            }
+        }
+        return result
     }
 
-    private static func expand(from src: URL, to dst: URL) throws {
-        let data = try Data(contentsOf: src, options: .mappedIfSafe)
-        var i = 0
-        func need(_ n: Int) throws { if i + n > data.count { throw Bad() } }
-        func u64() throws -> UInt64 {
-            try need(8)
+    private static func u64(_ data: Data, at i: Int) -> UInt64? {
+        var result: UInt64? = nil
+        if i + 8 <= data.count {
             var v: UInt64 = 0
             for k in 0..<8 { v |= UInt64(data[i + k]) << (8 * k) }
-            i += 8
-            return v
+            result = v
         }
-        try need(8)
-        guard data[0..<8].elementsEqual("TUGSPRS1".utf8) else { throw Bad() }
-        i = 8
-        let total = try u64()
-        let fd = open(dst.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
-        guard fd >= 0 else { throw Bad() }
-        defer { close(fd) }
-        guard ftruncate(fd, off_t(total)) == 0 else { throw Bad() } // sparse hole
-        while i < data.count {
-            let off = try u64()
-            let len = Int(try u64())
-            try need(len)
-            let wrote = data.withUnsafeBytes { raw -> Int in
-                pwrite(fd, raw.baseAddress!.advanced(by: i), len, off_t(off))
+        return result
+    }
+
+    private static func extent(_ data: Data, at i: Int) -> (offset: UInt64, length: Int)? {
+        var result: (offset: UInt64, length: Int)? = nil
+        if let off = u64(data, at: i), let len = u64(data, at: i + 8),
+           len <= UInt64(data.count - i - 16) {
+            result = (off, Int(len))
+        }
+        return result
+    }
+
+    private static func wrote(_ data: Data, from start: Int, length: Int,
+                              to fd: Int32, at offset: UInt64) -> Bool {
+        data.withUnsafeBytes { raw in
+            pwrite(fd, raw.baseAddress!.advanced(by: start), length, off_t(offset)) == length
+        }
+    }
+
+    private static func extentsEnd(_ data: Data, from start: Int, to fd: Int32) -> Int {
+        var i = start
+        var next = extent(data, at: i)
+        while let found = next,
+              wrote(data, from: i + 16, length: found.length, to: fd, at: found.offset) {
+            i += 16 + found.length
+            next = extent(data, at: i)
+        }
+        return i
+    }
+
+    static func expand(from src: URL, to dst: URL) throws {
+        let data = try Data(contentsOf: src, options: .mappedIfSafe)
+        var end = -1
+        if let total = u64(data, at: 8), data[0..<8].elementsEqual("TUGSPRS1".utf8) {
+            let fd = open(dst.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+            if fd >= 0 {
+                if ftruncate(fd, off_t(total)) == 0 { end = extentsEnd(data, from: 16, to: fd) }
+                close(fd)
             }
-            guard wrote == len else { throw Bad() }
-            i += len
         }
+        if end != data.count { throw Bad() }
     }
 }
 
@@ -327,35 +418,46 @@ struct TerminalView: View {
         .focused($focused)
         .onAppear { focused = true; console.start() }
         .onChange(of: guestArch) { _, _ in console.restart() }
+        .task { await Script.run(console) }
         .contentShape(Rectangle())
         .onTapGesture { focused = true }
         .onKeyPress(phases: [.down, .repeat]) { press in handle(press) }
     }
 
+    private func clipboard(_ characters: String) -> KeyPress.Result {
+        var result = KeyPress.Result.ignored
+        if characters == "c" && console.selectionRange != nil {
+            console.copySelection()
+            result = .handled
+        } else if characters == "v" {
+            console.paste()
+            result = .handled
+        }
+        return result
+    }
+
+    private func special(_ key: KeyEquivalent) -> KeyInput? {
+        let keys: [(KeyEquivalent, KeyInput)] = [
+            (.return, .enter), (.delete, .backspace), (.tab, .tab),
+            (.escape, .esc), (.upArrow, .up), (.downArrow, .down),
+            (.leftArrow, .left), (.rightArrow, .right)]
+        return keys.first(where: { pair in pair.0 == key })?.1
+    }
+
     private func handle(_ press: KeyPress) -> KeyPress.Result {
-        let mods = press.modifiers
-        if mods.contains(.command) { // clipboard; rest -> system
-            switch press.characters {
-            case "c": if console.selectionRange != nil { console.copySelection(); return .handled }
-            case "v": console.paste(); return .handled
-            default: break
-            }
-            return .ignored
+        var result = KeyPress.Result.handled
+        if press.modifiers.contains(.command) {
+            result = clipboard(press.characters)
+        } else if let key = special(press.key) {
+            console.send(key)
+        } else if press.modifiers.contains(.control), let c = press.characters.first {
+            console.send(.ctrl(c))
+        } else if !press.characters.isEmpty {
+            console.send(.text(press.characters))
+        } else {
+            result = .ignored
         }
-        let key = press.key
-        if key == .return        { console.send(.enter);     return .handled }
-        if key == .delete        { console.send(.backspace); return .handled }
-        if key == .tab           { console.send(.tab);       return .handled }
-        if key == .escape        { console.send(.esc);       return .handled }
-        if key == .upArrow       { console.send(.up);        return .handled }
-        if key == .downArrow     { console.send(.down);      return .handled }
-        if key == .leftArrow     { console.send(.left);      return .handled }
-        if key == .rightArrow    { console.send(.right);     return .handled }
-        if mods.contains(.control), let c = press.characters.first {
-            console.send(.ctrl(c)); return .handled
-        }
-        if !press.characters.isEmpty { console.send(.text(press.characters)); return .handled }
-        return .ignored
+        return result
     }
 }
 
@@ -391,7 +493,7 @@ struct KKey: Identifiable, Sendable {
 
 enum KB {
     static let rows: [[KKey]] = [
-        [.k("esc", .esc, 1.3)] + (1...12).map { KKey.fn("F\($0)") },
+        [.k("esc", .esc, 1.3)] + (1...12).map { number in KKey.fn("F\(number)") },
         [.c("`","~"), .c("1","!"), .c("2","@"), .c("3","#"), .c("4","$"), .c("5","%"),
          .c("6","^"), .c("7","&"), .c("8","*"), .c("9","("), .c("0",")"), .c("-","_"),
          .c("=","+"), .k("⌫", .backspace, 1.8)],
@@ -420,7 +522,7 @@ struct SoftKeyboardView: View {
         VStack(spacing: 5) {
             ForEach(KB.rows.indices, id: \.self) { r in
                 KeyRow(keys: KB.rows[r], upper: shift || caps,
-                       active: { active(for: $0) }, tap: tap)
+                       active: { key in active(for: key) }, tap: tap)
             }
         }
         .padding(6)
@@ -471,7 +573,7 @@ struct KeyRow: View {
     var body: some View {
         GeometryReader { geo in
             let spacing: CGFloat = 5
-            let total = keys.reduce(0) { $0 + $1.weight }
+            let total = keys.reduce(0) { sum, key in sum + key.weight }
             let unit = (geo.size.width - spacing * CGFloat(keys.count - 1)) / max(total, 1)
             HStack(spacing: spacing) {
                 ForEach(keys) { key in
@@ -492,8 +594,9 @@ struct KeyButton: View {
     let action: () -> Void
 
     private var label: String {
-        if case .char = key.kind { return upper ? key.shiftCap : key.cap }
-        return key.cap
+        var result = key.cap
+        if case .char = key.kind, upper { result = key.shiftCap }
+        return result
     }
 
     var body: some View {

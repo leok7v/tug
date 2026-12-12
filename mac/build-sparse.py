@@ -13,35 +13,50 @@
 # Usage: build-sparse.py <disk.img> <out.sparse>
 import os, sys, struct
 
-src, dst = sys.argv[1], sys.argv[2]
-size = os.path.getsize(src)
-fd = os.open(src, os.O_RDONLY)
-out = open(dst, "wb")
-out.write(b"TUGSPRS1")
-out.write(struct.pack("<Q", size))
 
-data_bytes = 0
-off = 0
-while off < size:
+def data_start(fd: int, off: int, size: int) -> int:
     try:
-        d = os.lseek(fd, off, os.SEEK_DATA)   # next allocated byte
+        start = os.lseek(fd, off, os.SEEK_DATA)
     except OSError:
-        break                                  # no more data -> trailing hole
-    h = os.lseek(fd, d, os.SEEK_HOLE)          # end of this data extent
-    length = h - d
-    os.lseek(fd, d, os.SEEK_SET)
-    out.write(struct.pack("<QQ", d, length))
+        start = size
+    return start
+
+
+def copy_extent(fd: int, out, start: int, length: int) -> None:
     remaining = length
-    while remaining > 0:
+    chunk = b"-"
+    os.lseek(fd, start, os.SEEK_SET)
+    while remaining > 0 and chunk:
         chunk = os.read(fd, min(1 << 20, remaining))
-        if not chunk:
-            raise IOError("short read packing sparse image")
         out.write(chunk)
         remaining -= len(chunk)
-    data_bytes += length
-    off = h
+    if remaining > 0:
+        raise IOError("short read packing sparse image")
 
-os.close(fd)
-out.close()
-print(f"sparse: {dst}  total={size/1e9:.1f}GB data={data_bytes/1e6:.1f}MB "
-      f"manifest={os.path.getsize(dst)/1e6:.1f}MB")
+
+def pack(src: str, dst: str) -> tuple[int, int]:
+    size = os.path.getsize(src)
+    fd = os.open(src, os.O_RDONLY)
+    data_bytes = 0
+    with open(dst, "wb") as out:
+        out.write(b"TUGSPRS1")
+        out.write(struct.pack("<Q", size))
+        start = data_start(fd, 0, size)
+        while start < size:
+            end = os.lseek(fd, start, os.SEEK_HOLE)
+            out.write(struct.pack("<QQ", start, end - start))
+            copy_extent(fd, out, start, end - start)
+            data_bytes += end - start
+            start = data_start(fd, end, size)
+    os.close(fd)
+    return size, data_bytes
+
+
+def main() -> None:
+    src, dst = sys.argv[1], sys.argv[2]
+    size, data_bytes = pack(src, dst)
+    print(f"sparse: {dst}  total={size/1e9:.1f}GB data={data_bytes/1e6:.1f}MB "
+          f"manifest={os.path.getsize(dst)/1e6:.1f}MB")
+
+
+main()

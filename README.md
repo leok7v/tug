@@ -32,12 +32,14 @@ Silicon and boots Bellard's stock riscv64 Linux 4.15 to a shell.
 
 - ~260 KB arm64 `temu`, **no external libraries** (FS_NET/SDL/x86/int128 off).
 - macOS *build* portability is isolated in `compat/` shim headers; the only
-  *functional* change is one tiny patch in `patches/` (see Milestone 1).
+  *functional* changes are commits over the tracked source in
+  `vendors/tinyemu` (see Milestone 1).
 
 ```sh
 make deps      # (macOS, one-time) Homebrew GNU build userland
-make vendors   # curl + checksum TinyEMU source and the riscv64 disk image
-make build     # compile temu (applies patches/)
+make vendors   # checksum + unpack the tracked riscv64 disk image
+make build     # compile temu from the tracked source in vendors/tinyemu
+make gate      # boot the stock image through ./tug and assert
 make boot6 MODE=test   # boot OUR 6.x kernel + rootfs, assert -> BOOT6: PASS
 ```
 
@@ -48,10 +50,11 @@ Built entirely **natively on macOS, no Docker / no fork / no heavy deps**:
 - **Toolchain:** riscv64-linux-musl GCC 13.3 via musl-cross-make (`make toolchain`).
 - **toybox** rootfs via mkroot (`make rootfs`); the guest also gets static
   bash/curl/busybox-vi (`make bash curl busyboxvi`), overlaid into the image.
-- **Our own Linux 6.1.176 kernel** boots on TinyEMU running our toybox userspace
-  (`uname` → `6.1.176 … riscv64 Toybox`). The one ingredient TinyEMU lacked was
-  the unprivileged `time` CSR (`rdtime`) modern userspace needs — a 6-line CPU
-  patch (`patches/tinyemu-rdtime.patch`, auto-applied by `make build`). See
+- **Our own Linux 7.3.8 kernel** (latest stable; 6.1.176 also works) boots on
+  TinyEMU running our toybox userspace (`uname` → `7.3.8 … riscv64 Toybox`). Two
+  ingredients TinyEMU lacked: the unprivileged `time` CSR (`rdtime`) modern
+  userspace needs, and a `/reserved-memory` node so a 6.4+ kernel leaves the
+  firmware's 2 MB alone (both commits over `vendors/tinyemu`). See
   [`docs/kernel.md`](docs/kernel.md) for the full reproducible recipe.
   `make boot6` boots it to an interactive shell (`make boot6 MODE=test` asserts).
 
@@ -75,7 +78,7 @@ as **32 MiB**, sub-0.2 s to userspace. A full modern Linux sandbox in ~38 MiB.
 
 `make embed` goes one step further: it `.incbin`s the bios + kernel + an
 interactive rootfs into the binary, producing **`./tug-embedded`** — a single
-**~5 MB self-contained executable** that boots our 6.1 Linux to a shell with **no
+**~8 MB self-contained executable** that boots our Linux to a shell with **no
 external files and no arguments** (run it from anywhere). That's the iOS/Android
 app-bundle shape: one binary = the whole sandbox.
 
@@ -85,10 +88,11 @@ The `boot6 MODE=test` and `apkboot MODE=test` targets assert
 non-interactively. To actually *use* the guest from your `zsh` prompt, run one of
 these in the foreground (your terminal is attached, so typing works):
 
-**Our own Linux 6.x -> interactive toybox shell** (needs the 6.x kernel built, see
-[`docs/kernel.md`](docs/kernel.md); the artifacts live in `vendors/diskimage/`):
+**Our own Linux -> interactive toybox shell** (needs our kernel, built by
+`make kernel`, see [`docs/kernel.md`](docs/kernel.md); the artifacts live in
+`vendors/diskimage/`):
 ```sh
-make boot6                # boots our 6.1 kernel to a toybox shell
+make boot6                # boots our kernel to a toybox shell
 # at the  $  prompt, try:
 #   uname -a
 #   cat /proc/cpuinfo
@@ -110,8 +114,8 @@ make orchestrator
 
 **Self-contained binary — nothing external:**
 ```sh
-make embed                # -> ./tug-embedded (~5 MB, payload baked in)
-./tug-embedded            # boots our 6.1 Linux to a shell, from anywhere, no args
+make embed                # -> ./tug-embedded (~8 MB, payload baked in)
+./tug-embedded            # boots our Linux to a shell, from anywhere, no args
 ```
 
 ### Phase 4 — persistent Alpine userland with `apk` ✅
@@ -136,7 +140,7 @@ make apkboot              # boot it interactively; first run seeds /dev/vda from
 make apkboot MODE=test    # non-interactive: assert mount + seed + apk + (slow) update
 ```
 
-How it works: our 6.1 kernel already has `VIRTIO_BLK` + `EXT4` built in, so the
+How it works: our kernel already has `VIRTIO_BLK` + `EXT4` built in, so the
 data disk attaches as `/dev/vda` (no kernel rebuild, no TinyEMU patch — the
 orchestrator drives the existing block-device API). A toybox initramfs (`/init`
 = `config/tug-apk-init`) mounts `/dev/vda`, and on first boot extracts the Alpine
@@ -163,11 +167,11 @@ src/tug.c           standalone programmatic orchestrator (+ virtio-blk, 9p, ssh 
 config/tug-init     TinyEMU-appropriate pid-1 init for the full-system boot
 config/tug-apk-init pid-1 init that seeds + switch_roots into the Alpine apk disk
 compat/             macOS build shims (keep vendored source pristine)
-patches/            functional emulator patches (rdtime, fence.tso, timer, …), applied on extract
 scripts/            boot6.sh, apkboot.sh, build-*.sh, embed-gen.sh
 docs/kernel.md      reproducible "our 6.x kernel on TinyEMU" recipe
 www/                self-contained landing page (GitHub Pages); `make -C www`
-vendors/            downloads + extracted sources + build (gitignored)
+vendors/tinyemu/    the TinyEMU source, tracked, our changes as commits over 2019-12-21
+vendors/            every other download + extracted source + build (gitignored)
 ```
 
 ## Next
@@ -177,5 +181,4 @@ vendors/            downloads + extracted sources + build (gitignored)
 - Phase 3 (now that we have a baseline — ~6.5 MiB overhead, 0.15 s boot):
   direct-threaded interpreter, Mach-exception MMU, register pinning, AOT
   (see `PLAN.md` §3).
-- tcc in-guest self-linking (needs a tcc-friendly libc); make the kernel build a
-  `make` target.
+- tcc in-guest self-linking (needs a tcc-friendly libc).

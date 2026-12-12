@@ -26,8 +26,29 @@ extension View {
         highPriorityGesture(
             SpatialTapGesture(coordinateSpace: .named(space))
                 .modifiers(.shift)
-                .onEnded { action($0.location) })
+                .onEnded { tap in action(tap.location) })
     }
+}
+
+enum AppWindow {
+
+    @MainActor static func resize(_ size: String) -> String {
+        var result = "no window"
+        let wh = size.split(separator: "x").compactMap { part in Double(part) }
+        if wh.count == 2, let window = NSApp.windows.first(where: { window in
+            window.isVisible
+        }) {
+            window.setContentSize(NSSize(width: wh[0], height: wh[1]))
+            result = "content \(Int(wh[0]))x\(Int(wh[1]))"
+        }
+        return result
+    }
+
+    @MainActor static func quit() {
+        NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil,
+                      afterDelay: 0)
+    }
+
 }
 
 enum FontMetrics {

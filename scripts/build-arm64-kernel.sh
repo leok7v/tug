@@ -13,41 +13,11 @@ LLVM="$(brew --prefix llvm)/bin"
 LLD="$(brew --prefix lld)/bin"
 export PATH="$LLVM:$LLD:$BREW/opt/make/libexec/gnubin:$BREW/opt/bison/bin:$BREW/opt/flex/bin:$BREW/opt/findutils/libexec/gnubin:$BREW/opt/coreutils/libexec/gnubin:$BREW/opt/gnu-sed/libexec/gnubin:$BREW/opt/gawk/libexec/gnubin:$BREW/bin:$PATH"
 
-# kernel source on a case-sensitive APFS volume (the Linux tree has files that
-# differ only in case — they collide on macOS's default case-insensitive APFS).
-VOL=/Volumes/tugkbuild
-if [ ! -d "$VOL" ]; then
-  hdiutil create -size 16g -type SPARSE -fs 'Case-sensitive APFS' \
-    -volname tugkbuild "$REPO/vendors/tugkbuild.sparseimage" >/dev/null
-  hdiutil attach "$REPO/vendors/tugkbuild.sparseimage" >/dev/null
-fi
-TARBALL="$REPO/vendors/linux-$KVER.tar.xz"
-[ -f "$TARBALL" ] || curl -fSL -o "$TARBALL" "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KVER.tar.xz"
-SRC="$VOL/linux-$KVER"
-[ -d "$SRC" ] || tar xf "$TARBALL" -C "$VOL"
+SRC="$(sh "$REPO/scripts/kernel-source.sh" "$KVER" "$SR/include/elf.h")"
 cd "$SRC"
-
-# host-tool shims: macOS lacks <elf.h>/<endian.h>/<byteswap.h>; uuid_t clashes.
-mkdir -p khostinc
-cp "$SR/include/elf.h" khostinc/ 2>/dev/null || true
-printf '#pragma once\n#define bswap_16 __builtin_bswap16\n#define bswap_32 __builtin_bswap32\n#define bswap_64 __builtin_bswap64\n' > khostinc/byteswap.h
-cat > khostinc/endian.h <<'EH'
-#pragma once
-#include <libkern/OSByteOrder.h>
-#define htole16(x) OSSwapHostToLittleInt16(x)
-#define htole32(x) OSSwapHostToLittleInt32(x)
-#define htole64(x) OSSwapHostToLittleInt64(x)
-#define le16toh(x) OSSwapLittleToHostInt16(x)
-#define le32toh(x) OSSwapLittleToHostInt32(x)
-#define le64toh(x) OSSwapLittleToHostInt64(x)
-#define htobe16(x) OSSwapHostToBigInt16(x)
-#define htobe32(x) OSSwapHostToBigInt32(x)
-#define htobe64(x) OSSwapHostToBigInt64(x)
-#define be16toh(x) OSSwapBigToHostInt16(x)
-#define be32toh(x) OSSwapBigToHostInt32(x)
-#define be64toh(x) OSSwapBigToHostInt64(x)
-EH
-HOSTFIX="-I$SRC/khostinc -D_UUID_T -D__GETHOSTUUID_H"
+SSL="$(brew --prefix openssl)"
+HOSTFIX="-I$SRC/khostinc -I$SSL/include -D_UUID_T -D__GETHOSTUUID_H"
+export HOSTLDFLAGS="-L$SSL/lib"
 
 make LLVM=1 ARCH=arm64 defconfig
 # initramfs + the virtio devices VZ exposes; KVM off (no nested virt under VZ,
