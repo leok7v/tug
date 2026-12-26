@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <inttypes.h>
 #include <fcntl.h>
@@ -24,6 +25,7 @@ extern void (*tug_poweroff_hook)(void);
 #define TUG_SECTOR_SIZE 512
 #define TUG_IN_RING     8192     /* host->guest input ring (bytes) */
 #define MAX_EXEC_CYCLE  500000
+#define TUG_KEY_POWER   116
 #define MAX_SLEEP_TIME  10       /* ms: caps run-loop latency for tug_input/stop */
 
 typedef struct {
@@ -44,6 +46,7 @@ struct tug {
     /* terminal size (tug_resize) */
     int   cols, rows;
     volatile int resize_pending;
+    volatile int power_pending;
 
     /* control / lifecycle */
     volatile int stop_flag;        /* tug_stop -> tug_run returns asap */
@@ -51,6 +54,11 @@ struct tug {
     int          exit_status;
 
     int blk_fd;                    /* data-disk fd, fsync'd + closed in tug_free */
+
+    CharacterDevice *console;
+    EthernetDevice  *net;
+    BlockDevice     *blk;
+    FSDevice        *fs;
 };
 
 /* single live instance, for the global power-off hook */
@@ -223,6 +231,16 @@ static int tug_resize_taken(tug *t, int *cols, int *rows)
     return pending;
 }
 
+static int tug_power_taken(tug *t)
+{
+    int pending;
+    pthread_mutex_lock(&t->in_mtx);
+    pending = t->power_pending;
+    t->power_pending = 0;
+    pthread_mutex_unlock(&t->in_mtx);
+    return pending;
+}
+
 static void tug_step(tug *t)
 {
     VirtMachine *m = t->vm;
@@ -259,6 +277,10 @@ static void tug_step(tug *t)
 #else
     (void)ret;
 #endif
+    if (tug_power_taken(t)) {
+        vm_send_key_event(m, TRUE, TUG_KEY_POWER);
+        vm_send_key_event(m, FALSE, TUG_KEY_POWER);
+    }
     virt_machine_interp(m, MAX_EXEC_CYCLE);
 }
 
@@ -285,6 +307,7 @@ static void tug_free_params(VirtMachineParams *p)
     free(p->cmdline);
     free(p->tab_eth[0].driver);
     free(p->tab_fs[0].tag);
+    free(p->input_device);
 }
 
 static tug *tug_alloc(const tug_settings *settings, const tug_host *host)
@@ -310,6 +333,7 @@ static void tug_params_init(VirtMachineParams *p, tug *t)
     p->vmc->virt_machine_set_defaults(p);
     p->ram_size = (uint64_t)(settings->ram_mb > 0 ? settings->ram_mb : 256) << 20;
     p->rtc_real_time = TRUE;
+    p->input_device = strdup("virtio");
     p->files[VM_FILE_BIOS].buf   = (uint8_t *)settings->bios;
     p->files[VM_FILE_BIOS].len   = settings->bios_len;
     p->files[VM_FILE_KERNEL].buf = (uint8_t *)settings->kernel;
@@ -324,17 +348,41 @@ static void tug_params_init(VirtMachineParams *p, tug *t)
     dev->write_data = tug_console_write;
     dev->read_data  = tug_console_read;
     p->console = dev;
+    t->console = dev;
 #ifdef CONFIG_SLIRP
-    p->tab_eth[0].driver = strdup("user");
-    p->tab_eth[0].net = tug_slirp_open(t);
-    p->eth_count = p->tab_eth[0].net ? 1 : 0;
+    if (settings->open) {
+        p->tab_eth[0].driver = strdup("user");
+        p->tab_eth[0].net = tug_slirp_open(t);
+        t->net = p->tab_eth[0].net;
+        p->eth_count = p->tab_eth[0].net ? 1 : 0;
+        slirp_set_host_loopback(slirp_state, 1);
+    }
 #endif
+}
+
+static int path_under(const char *path, const char *top)
+{
+    size_t n = strlen(top);
+    return strncmp(path, top, n) == 0 &&
+           (path[n] == '/' || path[n] == '\0' || strcmp(top, "/") == 0);
+}
+
+int tug_share_larger(const char *dir)
+{
+    char real[PATH_MAX], cwd[PATH_MAX], home[PATH_MAX];
+    const char *h = getenv("HOME");
+    int known = dir && realpath(dir, real) && getcwd(cwd, sizeof(cwd)) &&
+                realpath(cwd, cwd);
+    int is_home = known && h && realpath(h, home) && strcmp(real, home) == 0;
+    return !known || strcmp(real, "/") == 0 || is_home ||
+           !path_under(real, cwd);
 }
 
 static int tug_share_attach(VirtMachineParams *p, const char *dir)
 {
     FSDevice *fs = dir ? fs_disk_init(dir) : NULL;
     if (fs) {
+        fs_disk_set_walled(fs, 1);
         p->tab_fs[0].fs_dev = fs;
         p->tab_fs[0].tag = strdup("tugshare");
         p->fs_count = 1;
@@ -374,19 +422,24 @@ static VirtMachine *tug_machine_init(tug *t, VirtMachineParams *p)
     return vm;
 }
 
-static void tug_unbooted_free(tug *t, VirtMachineParams *p)
+static void tug_devices_freed(tug *t)
 {
-    FSDevice *fs = p->tab_fs[0].fs_dev;
-    BlockDevice *blk = p->tab_drive[0].block_dev;
-    if (fs) {
-        fs->fs_end(fs);
-        free(fs);
+    if (t->fs) {
+        t->fs->fs_end(t->fs);
+        free(t->fs);
     }
-    if (blk) {
-        free(blk->opaque);
-        free(blk);
+    if (t->blk) {
+        free(t->blk->opaque);
+        free(t->blk);
     }
-    free(p->console);
+#ifdef CONFIG_SLIRP
+    if (t->net) {
+        slirp_cleanup(t->net->opaque);
+        slirp_state = NULL;
+        free(t->net);
+    }
+#endif
+    free(t->console);
     pthread_mutex_destroy(&t->in_mtx);
     free(t);
 }
@@ -395,15 +448,31 @@ tug *tug_new(const tug_settings *settings, const tug_host *host)
 {
     VirtMachineParams params, *p = &params;
     tug *t = NULL;
-    if (settings && host && settings->bios && settings->kernel) {
+    int closed = settings && !settings->open && settings->nforwards > 0;
+    int larger = settings && settings->share_dir &&
+                 !settings->share_confirmed &&
+                 tug_share_larger(settings->share_dir);
+    if (closed) {
+        fprintf(stderr, "tug: a forward needs the network of the open mode "
+                "(-o)\n");
+    }
+    if (larger) {
+        fprintf(stderr, "tug: share %s is outside the working folder; "
+                "the person at the keyboard must confirm it (-o)\n",
+                settings->share_dir);
+    }
+    if (settings && host && settings->bios && settings->kernel && !closed &&
+        !larger) {
         t = tug_alloc(settings, host);
         tug_params_init(p, t);
         if (tug_share_attach(p, settings->share_dir) == 0 &&
             tug_disk_attach(t, p, settings->disk_path) == 0)
             t->vm = tug_machine_init(t, p);
+        t->fs  = p->tab_fs[0].fs_dev;
+        t->blk = p->tab_drive[0].block_dev;
         tug_free_params(p);
         if (!t->vm) {
-            tug_unbooted_free(t, p);
+            tug_devices_freed(t);
             t = NULL;
         }
     }
@@ -434,10 +503,10 @@ int tug_run(tug *t)
     return status;
 }
 
-void tug_input(tug *t, const uint8_t *data, int len)
+int tug_input(tug *t, const uint8_t *data, int len)
 {
+    int i = 0;
     if (t && data && len > 0) {
-        int i = 0;
         pthread_mutex_lock(&t->in_mtx);
         while (i < len && (t->in_tail + 1) % TUG_IN_RING != t->in_head) {
             t->in[t->in_tail] = data[i++];
@@ -445,6 +514,7 @@ void tug_input(tug *t, const uint8_t *data, int len)
         }
         pthread_mutex_unlock(&t->in_mtx);
     }
+    return i;
 }
 
 void tug_resize(tug *t, int cols, int rows)
@@ -454,6 +524,15 @@ void tug_resize(tug *t, int cols, int rows)
         t->cols = cols;
         t->rows = rows;
         t->resize_pending = 1;
+        pthread_mutex_unlock(&t->in_mtx);
+    }
+}
+
+void tug_power_button(tug *t)
+{
+    if (t) {
+        pthread_mutex_lock(&t->in_mtx);
+        t->power_pending = 1;
         pthread_mutex_unlock(&t->in_mtx);
     }
 }
@@ -477,7 +556,6 @@ void tug_free(tug *t)
             tug_poweroff_hook = NULL;
         }
         virt_machine_end(t->vm);
-        pthread_mutex_destroy(&t->in_mtx);
-        free(t);
+        tug_devices_freed(t);
     }
 }

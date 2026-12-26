@@ -203,7 +203,7 @@ udp_input(register struct mbuf *m, int iphlen)
 	/*
 	 * Now we sendto() the packet.
 	 */
-	if(sosendto(so,m) == -1) {
+	if(slirp_loopback_refused(slirp, so->so_faddr) || sosendto(so,m) == -1) {
 	  m->m_len += iphlen;
 	  m->m_data -= iphlen;
 	  *ip=save_ip;

@@ -32,6 +32,12 @@ printed() {
     grep -q "$2" "$1" || fail "$3: no '$2' in $1"
 }
 
+absent() {
+    if grep -q "$2" "$1"; then
+        fail "$3: '$2' in $1"
+    fi
+}
+
 refused() {
     what=$1
     shift
@@ -49,7 +55,7 @@ mkdir -p "$work/share"
 cp "$image/root-riscv64.bin" "$work/root.bin"
 echo "share-from-host" > "$work/share/in.txt"
 
-printf '%s\n' 'uname -m' 'echo shell-$((6 * 7))' 'stty size' \
+printf '%s\n' 'uname -m' 'echo shell-$((6 * 7))' 'stty size' 'ifconfig -a' \
     'mkdir -p /mnt/s && mount -t 9p -o trans=virtio tugshare /mnt/s' \
     'cat /mnt/s/in.txt' 'echo share-from-guest > /mnt/s/out.txt' \
     'echo disk-kept > /root/mark.txt' 'sync' 'halt -f' |
@@ -60,6 +66,12 @@ printed "$work/boot1.log" '^25 80' "the resize to the default size"
 printed "$work/boot1.log" '^share-from-host' "the share, host to guest"
 printed "$work/share/out.txt" '^share-from-guest' "the share, guest to host"
 printed "$work/boot1.log" 'System halted' "the power off"
+printed "$work/boot1.log" '^lo ' "the interface list of the safe mode"
+absent "$work/boot1.log" 'eth0' "the safe mode has no network"
+
+printf '%s\n' 'ifconfig -a' 'halt -f' | boot "$work/open.log" -o ||
+    fail "the open boot left with a non-zero status"
+printed "$work/open.log" 'eth0' "the open mode has the network"
 
 printf '%s\n' 'cat /root/mark.txt' 'halt -f' |
     boot "$work/boot2.log" -b || fail "boot 2 left with a non-zero status"

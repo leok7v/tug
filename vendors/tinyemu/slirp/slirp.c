@@ -197,6 +197,7 @@ Slirp *slirp_init(int restricted, struct in_addr vnetwork,
     slirp_init_once();
 
     slirp->restricted = restricted;
+    slirp->host_loopback = 1;
 
     if_init(slirp);
     ip_init(slirp);
@@ -225,8 +226,45 @@ Slirp *slirp_init(int restricted, struct in_addr vnetwork,
     return slirp;
 }
 
+static void mbuf_list_freed(struct mbuf *head)
+{
+    while (head->m_next != head) {
+        struct mbuf *m = head->m_next;
+        remque(m);
+        if (m->m_flags & M_EXT)
+            free(m->m_ext);
+        free(m);
+    }
+}
+
+void slirp_set_host_loopback(Slirp *slirp, int reachable)
+{
+    slirp->host_loopback = reachable;
+}
+
+int slirp_loopback_refused(Slirp *slirp, struct in_addr faddr)
+{
+    return !slirp->host_loopback &&
+           (faddr.s_addr & slirp->vnetwork_mask.s_addr) ==
+           slirp->vnetwork_addr.s_addr &&
+           faddr.s_addr != slirp->vnameserver_addr.s_addr;
+}
+
 void slirp_cleanup(Slirp *slirp)
 {
+    while (slirp->tcb.so_next != &slirp->tcb) {
+        struct socket *so = slirp->tcb.so_next;
+        if (so->so_tcpcb) {
+            tcp_close(so->so_tcpcb);
+        } else {
+            closesocket(so->s);
+            sofree(so);
+        }
+    }
+    while (slirp->udb.so_next != &slirp->udb)
+        udp_detach(slirp->udb.so_next);
+    mbuf_list_freed(&slirp->m_usedlist);
+    mbuf_list_freed(&slirp->m_freelist);
     free(slirp->tftp_prefix);
     free(slirp->bootp_filename);
     free(slirp);

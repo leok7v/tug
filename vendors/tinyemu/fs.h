@@ -194,6 +194,7 @@ struct FSDevice {
 };
 
 FSDevice *fs_disk_init(const char *root_path);
+void fs_disk_set_walled(FSDevice *fs, int walled);
 FSDevice *fs_mem_init(void);
 FSDevice *fs_net_init(const char *url, void (*start)(void *opaque), void *opaque);
 void fs_net_set_pwd(FSDevice *fs, const char *pwd);

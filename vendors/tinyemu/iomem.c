@@ -109,7 +109,7 @@ static PhysMemoryRange *default_register_ram(PhysMemoryMap *s, uint64_t addr,
     pr->phys_mem = mallocz(size);
     if (!pr->phys_mem) {
         fprintf(stderr, "Could not allocate VM memory\n");
-        exit(1);
+        return NULL;
     }
 
     if (devram_flags & DEVRAM_FLAG_DIRTY_BITS) {

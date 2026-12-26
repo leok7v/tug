@@ -60,6 +60,8 @@ typedef struct RISCVMachine {
     VIRTIODevice *mouse_dev;
 
     int virtio_count;
+    VIRTIODevice *virtio_devs[32];
+    int virtio_dev_count;
 } RISCVMachine;
 
 #define LOW_RAM_SIZE   0x00010000 /* 64KB */
@@ -837,11 +839,6 @@ static void copy_bios(RISCVMachine *s, const uint8_t *buf, int buf_len,
     uint8_t *ram_ptr;
     uint32_t *q;
 
-    if (buf_len > s->ram_size) {
-        vm_error("BIOS too big\n");
-        exit(1);
-    }
-
     ram_ptr = get_ram_ptr(s, RAM_BASE_ADDR, TRUE);
     memcpy(ram_ptr, buf, buf_len);
 
@@ -854,10 +851,6 @@ static void copy_bios(RISCVMachine *s, const uint8_t *buf, int buf_len,
             align = 2 << 20; /* 2 MB page align */
         kernel_base = (buf_len + align - 1) & ~(align - 1);
         memcpy(ram_ptr + kernel_base, kernel_buf, kernel_buf_len);
-        if (kernel_buf_len + kernel_base > s->ram_size) {
-            vm_error("kernel too big");
-            exit(1);
-        }
     }
 
     initrd_base = 0;
@@ -867,10 +860,6 @@ static void copy_bios(RISCVMachine *s, const uint8_t *buf, int buf_len,
         if (initrd_base > (128 << 20))
             initrd_base = 128 << 20;
         memcpy(ram_ptr + initrd_base, initrd_buf, initrd_buf_len);
-        if (initrd_buf_len + initrd_base > s->ram_size) {
-            vm_error("initrd too big");
-            exit(1);
-        }
     }
     
     ram_ptr = get_ram_ptr(s, 0, TRUE);
@@ -899,30 +888,49 @@ static void riscv_flush_tlb_write_range(void *opaque, uint8_t *ram_addr,
     riscv_cpu_flush_tlb_write_range_ram(s->cpu_state, ram_addr, ram_size);
 }
 
+static const char *payload_misfit(const VirtMachineParams *p, int max_xlen)
+{
+    uint64_t ram = p->ram_size;
+    uint64_t bios = p->files[VM_FILE_BIOS].len;
+    uint64_t kernel = p->files[VM_FILE_KERNEL].len;
+    uint64_t initrd = p->files[VM_FILE_INITRD].len;
+    uint64_t align = max_xlen == 32 ? 4 << 20 : 2 << 20;
+    uint64_t kernel_base = (bios + align - 1) & ~(align - 1);
+    uint64_t initrd_base = ram / 2 > (128 << 20) ? 128 << 20 : ram / 2;
+    const char *misfit = NULL;
+    if (bios > ram) {
+        misfit = "BIOS too big";
+    } else if (kernel > 0 && kernel_base + kernel > ram) {
+        misfit = "kernel too big";
+    } else if (initrd > 0 && initrd_base + initrd > ram) {
+        misfit = "initrd too big";
+    }
+    return misfit;
+}
+
 static void riscv_machine_set_defaults(VirtMachineParams *p)
 {
 }
 
-static VirtMachine *riscv_machine_init(const VirtMachineParams *p)
+static int machine_xlen(const char *name)
 {
-    RISCVMachine *s;
-    VIRTIODevice *blk_dev;
-    int irq_num, i, max_xlen, ram_flags;
-    VIRTIOBusDef vbus_s, *vbus = &vbus_s;
-
-
-    if (!strcmp(p->machine_name, "riscv32")) {
+    int max_xlen = 0;
+    if (!strcmp(name, "riscv32")) {
         max_xlen = 32;
-    } else if (!strcmp(p->machine_name, "riscv64")) {
+    } else if (!strcmp(name, "riscv64")) {
         max_xlen = 64;
-    } else if (!strcmp(p->machine_name, "riscv128")) {
+    } else if (!strcmp(name, "riscv128")) {
         max_xlen = 128;
     } else {
-        vm_error("unsupported machine: %s\n", p->machine_name);
-        return NULL;
+        vm_error("unsupported machine: %s\n", name);
     }
-    
-    s = mallocz(sizeof(*s));
+    return max_xlen;
+}
+
+static RISCVMachine *machine_core(const VirtMachineParams *p, int max_xlen)
+{
+    RISCVMachine *s = mallocz(sizeof(*s));
+    int ram;
     s->common.vmc = p->vmc;
     s->ram_size = p->ram_size;
     s->max_xlen = max_xlen;
@@ -930,17 +938,27 @@ static VirtMachine *riscv_machine_init(const VirtMachineParams *p)
     /* needed to handle the RAM dirty bits */
     s->mem_map->opaque = s;
     s->mem_map->flush_tlb_write_range = riscv_flush_tlb_write_range;
-
     s->cpu_state = riscv_cpu_init(s->mem_map, max_xlen);
-    if (!s->cpu_state) {
+    if (!s->cpu_state)
         vm_error("unsupported max_xlen=%d\n", max_xlen);
-        /* XXX: should free resources */
-        return NULL;
+    ram = s->cpu_state &&
+          cpu_register_ram(s->mem_map, RAM_BASE_ADDR, p->ram_size, 0) &&
+          cpu_register_ram(s->mem_map, 0x00000000, LOW_RAM_SIZE, 0);
+    if (!ram) {
+        if (s->cpu_state)
+            riscv_cpu_end(s->cpu_state);
+        phys_mem_map_end(s->mem_map);
+        free(s);
+        s = NULL;
     }
-    /* RAM */
-    ram_flags = 0;
-    cpu_register_ram(s->mem_map, RAM_BASE_ADDR, p->ram_size, ram_flags);
-    cpu_register_ram(s->mem_map, 0x00000000, LOW_RAM_SIZE, 0);
+    return s;
+}
+
+static void machine_devices(RISCVMachine *s, const VirtMachineParams *p)
+{
+    VIRTIODevice *blk_dev;
+    int irq_num, i;
+    VIRTIOBusDef vbus_s, *vbus = &vbus_s;
     s->rtc_real_time = p->rtc_real_time;
     if (p->rtc_real_time) {
         s->rtc_start_time = rtc_get_real_time(s);
@@ -971,6 +989,7 @@ static VirtMachine *riscv_machine_init(const VirtMachineParams *p)
     if (p->console) {
         vbus->irq = &s->plic_irq[irq_num];
         s->common.console_dev = virtio_console_init(vbus, p->console);
+        s->virtio_devs[s->virtio_dev_count++] = s->common.console_dev;
         vbus->addr += VIRTIO_SIZE;
         irq_num++;
         s->virtio_count++;
@@ -979,7 +998,8 @@ static VirtMachine *riscv_machine_init(const VirtMachineParams *p)
     /* virtio net device */
     for(i = 0; i < p->eth_count; i++) {
         vbus->irq = &s->plic_irq[irq_num];
-        virtio_net_init(vbus, p->tab_eth[i].net);
+        s->virtio_devs[s->virtio_dev_count++] =
+            virtio_net_init(vbus, p->tab_eth[i].net);
         s->common.net = p->tab_eth[i].net;
         vbus->addr += VIRTIO_SIZE;
         irq_num++;
@@ -990,6 +1010,7 @@ static VirtMachine *riscv_machine_init(const VirtMachineParams *p)
     for(i = 0; i < p->drive_count; i++) {
         vbus->irq = &s->plic_irq[irq_num];
         blk_dev = virtio_block_init(vbus, p->tab_drive[i].block_dev);
+        s->virtio_devs[s->virtio_dev_count++] = blk_dev;
         (void)blk_dev;
         vbus->addr += VIRTIO_SIZE;
         irq_num++;
@@ -1002,6 +1023,7 @@ static VirtMachine *riscv_machine_init(const VirtMachineParams *p)
         vbus->irq = &s->plic_irq[irq_num];
         fs_dev = virtio_9p_init(vbus, p->tab_fs[i].fs_dev,
                                 p->tab_fs[i].tag);
+        s->virtio_devs[s->virtio_dev_count++] = fs_dev;
         (void)fs_dev;
         //        virtio_set_debug(fs_dev, VIRTIO_DEBUG_9P);
         vbus->addr += VIRTIO_SIZE;
@@ -1054,14 +1076,30 @@ static VirtMachine *riscv_machine_init(const VirtMachineParams *p)
               p->files[VM_FILE_KERNEL].buf, p->files[VM_FILE_KERNEL].len,
               p->files[VM_FILE_INITRD].buf, p->files[VM_FILE_INITRD].len,
               p->cmdline);
-    
+}
+
+static VirtMachine *riscv_machine_init(const VirtMachineParams *p)
+{
+    int max_xlen = machine_xlen(p->machine_name);
+    const char *misfit = max_xlen ? payload_misfit(p, max_xlen) : NULL;
+    RISCVMachine *s = NULL;
+    if (misfit)
+        vm_error("%s for %" PRIu64 " MiB of RAM\n", misfit, p->ram_size >> 20);
+    if (max_xlen && !misfit)
+        s = machine_core(p, max_xlen);
+    if (s)
+        machine_devices(s, p);
     return (VirtMachine *)s;
 }
 
 static void riscv_machine_end(VirtMachine *s1)
 {
     RISCVMachine *s = (RISCVMachine *)s1;
-    /* XXX: stop all */
+    int i;
+    for (i = 0; i < s->virtio_dev_count; i++)
+        free(s->virtio_devs[i]);
+    free(s->keyboard_dev);
+    free(s->mouse_dev);
     riscv_cpu_end(s->cpu_state);
     phys_mem_map_end(s->mem_map);
     free(s);

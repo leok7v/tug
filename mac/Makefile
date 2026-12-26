@@ -21,7 +21,8 @@ ARM64   := $(wildcard ../vendors/diskimage/Image-arm64 \
              ../generated/tug-arm64-apk.cpio.gz ../generated/data-arm64.sparse)
 DERIVED := ../.build
 APP     := $(DERIVED)/Build/Products/Release/TugBoat.app
-.PHONY: all project mac release ios icons lsp open clean payload check
+ARM     ?= key
+.PHONY: all project mac release ios icons lsp open clean payload check power
 
 all: project
 
@@ -56,6 +57,10 @@ release: project
 	xcodebuild -project boat.xcodeproj -scheme Boat -destination 'platform=macOS' \
 	  -configuration Release -derivedDataPath $(DERIVED) build
 	@echo "built $(APP)"
+
+power: release
+	@mkdir -p ../tmp
+	python3 ../scripts/power-app-test.py $(APP) $(ARM) ../tmp/power-app-$(ARM).log
 
 ios: project
 	xcodebuild -project boat.xcodeproj -scheme Boat \

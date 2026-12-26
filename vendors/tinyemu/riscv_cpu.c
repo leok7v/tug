@@ -1334,7 +1334,7 @@ static RISCVCPUState *glue(riscv_cpu_init, MAX_XLEN)(PhysMemoryMap *mem_map)
 
 static void glue(riscv_cpu_end, MAX_XLEN)(RISCVCPUState *s)
 {
-#ifdef USE_GLOBAL_STATE
+#ifndef USE_GLOBAL_STATE
     free(s);
 #endif
 }

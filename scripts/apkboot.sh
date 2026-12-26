@@ -15,14 +15,19 @@ fresh_root "$ROOTFS_DIR"
 
 sh "$REPO/scripts/tug-seed.sh" "$WORK" "$ALPINE_TGZ"
 
-if [ "$MODE" = test ]; then
-    cat > "$WORK"/init <<'EOF'
+init_head() {
+    cat <<'EOF'
 #!/bin/sh
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mount -t devtmpfs dev /dev   2>/dev/null
 mount -t proc     proc /proc 2>/dev/null
 mount -t sysfs    sys /sys   2>/dev/null
 mkdir -p /mnt
+EOF
+}
+
+if [ "$MODE" = test ]; then
+    { init_head; cat <<'EOF'
 if mount -t ext4 /dev/vda /mnt 2>/dev/null || mount /dev/vda /mnt 2>/dev/null; then
     echo APK_VDA_MOUNT_OK
 else
@@ -62,6 +67,28 @@ fi
 sync
 poweroff -f
 EOF
+    } > "$WORK"/init
+elif [ "$MODE" = power ]; then
+    { init_head; cat <<'EOF'
+mount -t ext4 /dev/vda /mnt 2>/dev/null || echo POWER_NO_DISK
+[ -x /mnt/sbin/apk ] || ( cd /mnt && tar xpf /tug/alpine-minirootfs.tar.gz )
+mkdir -p /mnt/etc/tug-acpi/PWRF
+cp /tug/tug-power /mnt/etc/tug-acpi/PWRF/00000080
+chmod +x /mnt/etc/tug-acpi/PWRF/00000080
+mount -t devtmpfs dev /mnt/dev 2>/dev/null
+mount -t proc proc /mnt/proc 2>/dev/null
+mount -t sysfs sys /mnt/sys 2>/dev/null
+n=0
+while [ ! -e /mnt/dev/input/event0 ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+chroot /mnt /bin/busybox acpid -c /etc/tug-acpi -l /dev/null
+echo "POWER_INPUT: $(cd /mnt/dev/input && echo *), after $n waits"
+echo POWER_READY
+line=$(head -n 1)
+echo "GOT-$line"
+sync
+poweroff -f
+EOF
+    } > "$WORK"/init
 else
     cp "$APK_INIT" "$WORK"/init
 fi
@@ -70,7 +97,7 @@ chmod +x "$WORK"/init
 sh "$REPO/scripts/pack-initramfs.sh" "$WORK" "$IMG_DIR/tug-apk.cpio.gz"
 
 CMDLINE="console=hvc0 virtio_net.napi_tx=false"
-set -- -m 1024 -d "$DATA_DISK" -a "$CMDLINE" "$BBL" "$KERNEL" "$IMG_DIR/tug-apk.cpio.gz"
+set -- -o -m 1024 -d "$DATA_DISK" -a "$CMDLINE" "$BBL" "$KERNEL" "$IMG_DIR/tug-apk.cpio.gz"
 
 if [ "$MODE" = test ]; then
     mkfifo "$SCRATCH/console"
@@ -88,6 +115,9 @@ if [ "$MODE" = test ]; then
         tail -40 "$LOG"
         fail "tug status $STATUS, log $LOG"
     fi
+elif [ "$MODE" = power ]; then
+    python3 "$REPO/scripts/power-test.py" "${POWER_ARM:-button}" "$LOG" \
+        "$TUG" -c "${TUG_BUDGET:-3000}" "$@" || fail "power test, log $LOG"
 else
     echo "Booting the persistent Alpine/apk guest. Exit emulator: Ctrl-a x"
     exec "$TUG" "$@"

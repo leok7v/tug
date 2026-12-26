@@ -48,6 +48,8 @@ typedef struct {
     const uint8_t *bios,  *kernel, *initrd;
     int            bios_len, kernel_len, initrd_len;
     long long      budget;
+    int            open;
+    int            share_confirmed;
 } tug_settings;
 
 #define TUG_EXIT_BUDGET 2
@@ -61,10 +63,14 @@ tug *tug_new(const tug_settings *settings, const tug_host *host);
 int  tug_run(tug *t);
 
 /* Feed console input (keyboard bytes) to the guest. Thread-safe. */
-void tug_input(tug *t, const uint8_t *data, int len);
+int  tug_input(tug *t, const uint8_t *data, int len);
 
 /* Tell the guest the terminal size (columns x rows). Thread-safe. */
 void tug_resize(tug *t, int cols, int rows);
+
+void tug_power_button(tug *t);
+
+int  tug_share_larger(const char *dir);
 
 /* Ask tug_run() to return as soon as possible. Thread-safe. */
 void tug_stop(tug *t);

@@ -16,6 +16,8 @@ Slirp *slirp_init(int restricted, struct in_addr vnetwork,
                   const char *bootfile, struct in_addr vdhcp_start,
                   struct in_addr vnameserver, void *opaque);
 void slirp_cleanup(Slirp *slirp);
+void slirp_set_host_loopback(Slirp *slirp, int reachable);
+int slirp_loopback_refused(Slirp *slirp, struct in_addr faddr);
 
 void slirp_select_fill(Slirp *slirp, int *pnfds,
                        fd_set *readfds, fd_set *writefds, fd_set *xfds);

@@ -325,7 +325,10 @@ int tcp_fconnect(struct socket *so)
   DEBUG_CALL("tcp_fconnect");
   DEBUG_ARG("so = %lx", (long )so);
 
-  if( (ret = so->s = os_socket(AF_INET,SOCK_STREAM,0)) >= 0) {
+  if (slirp_loopback_refused(slirp, so->so_faddr)) {
+    errno = ECONNREFUSED;
+    ret = -1;
+  } else if( (ret = so->s = os_socket(AF_INET,SOCK_STREAM,0)) >= 0) {
     int opt, s=so->s;
     struct sockaddr_in addr;
 

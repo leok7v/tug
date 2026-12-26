@@ -180,6 +180,7 @@ struct Slirp {
     char client_hostname[33];
 
     int restricted;
+    int host_loopback;
     struct timeval tt;
     struct ex_list *exec_list;
 

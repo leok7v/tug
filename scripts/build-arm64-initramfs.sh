@@ -26,13 +26,16 @@ if grep -q " $NEWROOT " /proc/mounts 2>/dev/null; then
       | ( cd "$NEWROOT" && tar -xf - ) && sync && : > "$NEWROOT/.tug-seeded"
     printf '  tug: seeded. apk is now persistent on /dev/vda.\n'
   fi
-  mkdir -p "$NEWROOT/sbin" "$NEWROOT/usr/local/sbin" "$NEWROOT/usr/local/bin" "$NEWROOT/etc/profile.d"
+  mkdir -p "$NEWROOT/sbin" "$NEWROOT/usr/local/sbin" "$NEWROOT/usr/local/bin" "$NEWROOT/etc/profile.d" \
+           "$NEWROOT/etc/tug-acpi/PWRF"
   for f in /sbin/tug-login /usr/local/sbin/tug-winsize /usr/local/bin/essentials \
-           /usr/local/sbin/tug-beat /etc/profile.d/tug.sh /etc/profile.d/zz-essentials.sh; do
+           /usr/local/sbin/tug-beat /etc/profile.d/tug.sh /etc/profile.d/zz-essentials.sh \
+           /etc/tug-acpi/PWRF/00000080; do
     [ -e "$f" ] && cp "$f" "$NEWROOT$f" 2>/dev/null
   done
   chmod +x "$NEWROOT/sbin/tug-login" "$NEWROOT/usr/local/sbin/tug-winsize" \
-           "$NEWROOT/usr/local/sbin/tug-beat" "$NEWROOT/usr/local/bin/essentials" 2>/dev/null
+           "$NEWROOT/usr/local/sbin/tug-beat" "$NEWROOT/usr/local/bin/essentials" \
+           "$NEWROOT/etc/tug-acpi/PWRF/00000080" 2>/dev/null
   mkdir -p "$NEWROOT/dev" "$NEWROOT/proc" "$NEWROOT/sys" "$NEWROOT/tmp"
   mount --move /dev  "$NEWROOT/dev"  2>/dev/null
   mount --move /proc "$NEWROOT/proc" 2>/dev/null
@@ -58,6 +61,9 @@ udhcpc -i eth0 -q -n >/dev/null 2>&1
 [ -s /etc/resolv.conf ] || echo 'nameserver 1.1.1.1' > /etc/resolv.conf
 [ -x /usr/local/sbin/tug-winsize ] && /usr/local/sbin/tug-winsize &
 grep -q tug.beat /proc/cmdline && [ -x /usr/local/sbin/tug-beat ] && /usr/local/sbin/tug-beat &
+n=0
+while [ ! -e /dev/input/event0 ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+[ -x /etc/tug-acpi/PWRF/00000080 ] && acpid -c /etc/tug-acpi -l /dev/null
 cd /root 2>/dev/null || cd /
 SH=/bin/ash; [ -x /bin/bash ] && SH=/bin/bash
 export SHELL="$SH"
@@ -70,6 +76,9 @@ REPO_TC="$REPO/vendors/aarch64-linux-musl-cross"
 mkdir -p "$R/usr/local/sbin"
 cp "$REPO/config/tug-beat" "$R/usr/local/sbin/tug-beat"
 chmod +x "$R/usr/local/sbin/tug-beat"
+mkdir -p "$R/etc/tug-acpi/PWRF"
+cp "$REPO/config/tug-power" "$R/etc/tug-acpi/PWRF/00000080"
+chmod +x "$R/etc/tug-acpi/PWRF/00000080"
 if [ -d "$REPO_TC" ]; then
   CLANG="$(brew --prefix llvm)/bin/clang"; LLD="$(brew --prefix lld)/bin/ld.lld"
   "$CLANG" --target=aarch64-linux-musl --sysroot="$REPO_TC/aarch64-linux-musl" \

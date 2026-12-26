@@ -42,13 +42,15 @@
 typedef struct {
     FSDevice common;
     char *root_path;
+    int root_fd;
+    int nofollow;
 } FSDeviceDisk;
 
 static void fs_close(FSDevice *fs, FSFile *f);
 
 struct FSFile {
     uint32_t uid;
-    char *path; /* complete path */
+    char *path; /* relative to the root, "" is the root */
     BOOL is_opened;
     BOOL is_dir;
     union {
@@ -146,13 +148,19 @@ static void fs_statfs(FSDevice *fs1, FSStatFS *st)
 {
     FSDeviceDisk *fs = (FSDeviceDisk *)fs1;
     struct statfs st1;
-    statfs(fs->root_path, &st1);
+    fstatfs(fs->root_fd, &st1);
     st->f_bsize = st1.f_bsize;
     st->f_blocks = st1.f_blocks;
     st->f_bfree = st1.f_bfree;
     st->f_bavail = st1.f_bavail;
     st->f_files = st1.f_files;
     st->f_ffree = st1.f_ffree;
+}
+
+static BOOL name_valid(const char *name)
+{
+    return name[0] != '\0' && strcmp(name, ".") != 0 &&
+           strcmp(name, "..") != 0 && strchr(name, '/') == NULL;
 }
 
 static char *compose_path(const char *path, const char *name)
@@ -164,9 +172,84 @@ static char *compose_path(const char *path, const char *name)
     name_len = strlen(name);
     d = malloc(path_len + 1 + name_len + 1);
     memcpy(d, path, path_len);
-    d[path_len] = '/';
-    memcpy(d + path_len + 1, name, name_len + 1);
+    if (path_len > 0)
+        d[path_len++] = '/';
+    memcpy(d + path_len, name, name_len + 1);
     return d;
+}
+
+static int dir_opened(FSDevice *fs1, const char *path)
+{
+    FSDeviceDisk *fs = (FSDeviceDisk *)fs1;
+    char *copy = strdup(path);
+    char *part = copy;
+    int fd = dup(fs->root_fd);
+    while (fd >= 0 && part && *part) {
+        char *slash = strchr(part, '/');
+        int next;
+        if (slash)
+            *slash = '\0';
+        next = name_valid(part) ?
+            openat(fd, part, O_RDONLY | O_DIRECTORY | fs->nofollow) : -1;
+        if (!name_valid(part))
+            errno = EPERM;
+        close(fd);
+        fd = next;
+        part = slash ? slash + 1 : NULL;
+    }
+    free(copy);
+    return fd;
+}
+
+static int parent_opened(FSDevice *fs, const char *path, const char **last)
+{
+    char *copy = strdup(path);
+    char *slash = strrchr(copy, '/');
+    int fd;
+    if (slash) {
+        *slash = '\0';
+        fd = dir_opened(fs, copy);
+        *last = path + (slash - copy) + 1;
+    } else {
+        fd = dir_opened(fs, "");
+        *last = path;
+    }
+    free(copy);
+    return fd;
+}
+
+static int entry_stat(FSDevice *fs1, const char *path, struct stat *st)
+{
+    FSDeviceDisk *fs = (FSDeviceDisk *)fs1;
+    const char *last;
+    int ret = -1;
+    if (path[0] == '\0') {
+        ret = fstat(fs->root_fd, st);
+    } else {
+        int dfd = parent_opened(fs1, path, &last);
+        if (dfd >= 0) {
+            ret = fstatat(dfd, last, st, AT_SYMLINK_NOFOLLOW);
+            close(dfd);
+        }
+    }
+    return ret;
+}
+
+static int entry_opened(FSDevice *fs, const char *path, int flags)
+{
+    int nofollow = ((FSDeviceDisk *)fs)->nofollow;
+    const char *last;
+    int dfd, fd = -1;
+    if (path[0] == '\0' || (flags & O_DIRECTORY)) {
+        fd = dir_opened(fs, path);
+    } else {
+        dfd = parent_opened(fs, path, &last);
+        if (dfd >= 0) {
+            fd = openat(dfd, last, flags | nofollow);
+            close(dfd);
+        }
+    }
+    return fd;
 }
 
 static int fs_attach(FSDevice *fs1, FSFile **pf,
@@ -177,11 +260,11 @@ static int fs_attach(FSDevice *fs1, FSFile **pf,
     struct stat st;
     FSFile *f;
     
-    if (lstat(fs->root_path, &st) != 0) {
+    if (fstat(fs->root_fd, &st) != 0) {
         *pf = NULL;
         return -errno_to_p9(errno);
     }
-    f = fid_create(fs1, strdup(fs->root_path), uid);
+    f = fid_create(fs1, strdup(""), uid);
     stat_to_qid(qid, &st);
     *pf = f;
     return 0;
@@ -190,20 +273,23 @@ static int fs_attach(FSDevice *fs1, FSFile **pf,
 static int fs_walk(FSDevice *fs, FSFile **pf, FSQID *qids,
                    FSFile *f, int n, char **names)
 {
-    char *path, *path1;
+    char *path = strdup(f->path);
+    char *path1 = NULL;
     struct stat st;
-    int i;
-
-    path = strdup(f->path);
-    for(i = 0; i < n; i++) {
+    int i = 0;
+    int found = n > 0 && name_valid(names[0]);
+    while (found) {
         path1 = compose_path(path, names[i]);
-        if (lstat(path1, &st) != 0) {
+        found = entry_stat(fs, path1, &st) == 0;
+        if (found) {
+            free(path);
+            path = path1;
+            stat_to_qid(&qids[i], &st);
+            i++;
+            found = i < n && name_valid(names[i]);
+        } else {
             free(path1);
-            break;
         }
-        free(path);
-        path = path1;
-        stat_to_qid(&qids[i], &st);
     }
     *pf = fid_create(fs, path, f->uid);
     return i;
@@ -213,81 +299,85 @@ static int fs_walk(FSDevice *fs, FSFile **pf, FSQID *qids,
 static int fs_mkdir(FSDevice *fs, FSQID *qid, FSFile *f,
                     const char *name, uint32_t mode, uint32_t gid)
 {
-    char *path;
     struct stat st;
-    
-    path = compose_path(f->path, name);
-    if (mkdir(path, mode) < 0) {
-        free(path);
-        return -errno_to_p9(errno);
+    int dfd = name_valid(name) ? dir_opened(fs, f->path) : -1;
+    int ret = dfd >= 0 && mkdirat(dfd, name, mode) == 0 &&
+              fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 ?
+              0 : -errno_to_p9(name_valid(name) ? errno : EPERM);
+    if (dfd >= 0)
+        close(dfd);
+    if (ret == 0)
+        stat_to_qid(qid, &st);
+    return ret;
+}
+
+static int fs_opened_dir(FSDevice *fs, FSFile *f)
+{
+    int dfd = dir_opened(fs, f->path);
+    DIR *dirp = dfd >= 0 ? fdopendir(dfd) : NULL;
+    if (!dirp && dfd >= 0)
+        close(dfd);
+    if (dirp) {
+        f->is_opened = TRUE;
+        f->is_dir = TRUE;
+        f->u.dirp = dirp;
     }
-    if (lstat(path, &st) != 0) {
-        free(path);
-        return -errno_to_p9(errno);
+    return dirp ? 0 : -errno_to_p9(errno);
+}
+
+static int fs_opened_file(FSDevice *fs, FSFile *f, uint32_t flags)
+{
+    int fd = entry_opened(fs, f->path, p9_flags_to_host(flags) & ~O_CREAT);
+    if (fd >= 0) {
+        f->is_opened = TRUE;
+        f->is_dir = FALSE;
+        f->u.fd = fd;
     }
-    free(path);
-    stat_to_qid(qid, &st);
-    return 0;
+    return fd >= 0 ? 0 : -errno_to_p9(errno);
 }
 
 static int fs_open(FSDevice *fs, FSQID *qid, FSFile *f, uint32_t flags,
                    FSOpenCompletionFunc *cb, void *opaque)
 {
     struct stat st;
+    int ret;
     fs_close(fs, f);
-
-    if (stat(f->path, &st) != 0) 
-        return -errno_to_p9(errno);
-    stat_to_qid(qid, &st);
-    
-    if (flags & P9_O_DIRECTORY) {
-        DIR *dirp;
-        dirp = opendir(f->path);
-        if (!dirp)
-            return -errno_to_p9(errno);
-        f->is_opened = TRUE;
-        f->is_dir = TRUE;
-        f->u.dirp = dirp;
-    } else {
-        int fd;
-        fd = open(f->path, p9_flags_to_host(flags) & ~O_CREAT);
-        if (fd < 0)
-            return -errno_to_p9(errno);
-        f->is_opened = TRUE;
-        f->is_dir = FALSE;
-        f->u.fd = fd;
+    ret = entry_stat(fs, f->path, &st) == 0 ? 0 : -errno_to_p9(errno);
+    if (ret == 0 && S_ISLNK(st.st_mode) && ((FSDeviceDisk *)fs)->nofollow) {
+        ret = -P9_EPERM;
+    } else if (ret == 0 && ((flags & P9_O_DIRECTORY) || S_ISDIR(st.st_mode))) {
+        ret = fs_opened_dir(fs, f);
+    } else if (ret == 0) {
+        ret = fs_opened_file(fs, f, flags);
     }
-    return 0;
+    if (ret == 0)
+        stat_to_qid(qid, &st);
+    return ret;
 }
 
-static int fs_create(FSDevice *fs, FSQID *qid, FSFile *f, const char *name, 
+static int fs_create(FSDevice *fs, FSQID *qid, FSFile *f, const char *name,
                      uint32_t flags, uint32_t mode, uint32_t gid)
 {
     struct stat st;
-    char *path;
-    int ret, fd;
-
+    char *path = name_valid(name) ? compose_path(f->path, name) : NULL;
+    int fd = path ? entry_opened(fs, path, p9_flags_to_host(flags) | O_CREAT)
+                  : -1;
+    int ret = fd >= 0 && fchmod(fd, mode) == 0 && fstat(fd, &st) == 0 ?
+              0 : -errno_to_p9(path ? errno : EPERM);
     fs_close(fs, f);
-    
-    path = compose_path(f->path, name);
-    fd = open(path, p9_flags_to_host(flags) | O_CREAT, mode);
-    if (fd < 0) {
+    if (ret == 0) {
+        free(f->path);
+        f->path = path;
+        f->is_opened = TRUE;
+        f->is_dir = FALSE;
+        f->u.fd = fd;
+        stat_to_qid(qid, &st);
+    } else {
         free(path);
-        return -errno_to_p9(errno);
+        if (fd >= 0)
+            close(fd);
     }
-    ret = lstat(path, &st);
-    if (ret != 0) {
-        free(path);
-        close(fd);
-        return -errno_to_p9(errno);
-    }
-    free(f->path);
-    f->path = path;
-    f->is_opened = TRUE;
-    f->is_dir = FALSE;
-    f->u.fd = fd;
-    stat_to_qid(qid, &st);
-    return 0;
+    return ret;
 }
 
 static int fs_readdir(FSDevice *fs, FSFile *f, uint64_t offset,
@@ -314,15 +404,13 @@ static int fs_readdir(FSDevice *fs, FSFile *f, uint64_t offset,
         offset = telldir(f->u.dirp);
         d_type = de->d_type;
         if (d_type == DT_UNKNOWN) {
-            char *path;
             struct stat st;
-            path = compose_path(f->path, de->d_name);
-            if (lstat(path, &st) == 0) {
+            if (fstatat(dirfd(f->u.dirp), de->d_name, &st,
+                        AT_SYMLINK_NOFOLLOW) == 0) {
                 d_type = st.st_mode >> 12;
             } else {
                 d_type = DT_REG; /* default */
             }
-            free(path);
         }
         if (d_type == DT_DIR)
             type = P9_QTDIR;
@@ -389,7 +477,7 @@ static int fs_stat(FSDevice *fs, FSFile *f, FSStat *st)
 {
     struct stat st1;
 
-    if (lstat(f->path, &st1) != 0)
+    if (entry_stat(fs, f->path, &st1) != 0)
         return -P9_ENOENT;
     stat_to_qid(&st->qid, &st1);
     st->st_mode = st1.st_mode;
@@ -409,159 +497,160 @@ static int fs_stat(FSDevice *fs, FSFile *f, FSStat *st)
     return 0;
 }
 
+static int fs_setattr_at(int dfd, const char *last, uint32_t mask,
+                         uint32_t mode, uint32_t uid, uint32_t gid,
+                         uint64_t size, uint64_t atime_sec,
+                         uint64_t atime_nsec, uint64_t mtime_sec,
+                         uint64_t mtime_nsec);
+
 static int fs_setattr(FSDevice *fs, FSFile *f, uint32_t mask,
                       uint32_t mode, uint32_t uid, uint32_t gid,
                       uint64_t size, uint64_t atime_sec, uint64_t atime_nsec,
                       uint64_t mtime_sec, uint64_t mtime_nsec)
 {
-    BOOL ctime_updated = FALSE;
+    const char *last = ".";
+    int dfd = f->path[0] ? parent_opened(fs, f->path, &last) :
+                           dir_opened(fs, "");
+    int ret = dfd >= 0 ?
+              fs_setattr_at(dfd, last, mask, mode, uid, gid, size, atime_sec,
+                            atime_nsec, mtime_sec, mtime_nsec) :
+              -errno_to_p9(errno);
+    if (dfd >= 0)
+        close(dfd);
+    return ret;
+}
 
-    if (mask & (P9_SETATTR_UID | P9_SETATTR_GID)) {
-        if (lchown(f->path, (mask & P9_SETATTR_UID) ? uid : -1,
-                   (mask & P9_SETATTR_GID) ? gid : -1) < 0)
-            return -errno_to_p9(errno);
-        ctime_updated = TRUE;
-    }
+static struct timespec time_of(uint32_t mask, uint32_t asked, uint32_t set,
+                               uint64_t sec, uint64_t nsec)
+{
+    struct timespec ts;
+    ts.tv_sec = (mask & asked) && (mask & set) ? sec : 0;
+    ts.tv_nsec = !(mask & asked) ? UTIME_OMIT :
+                 (mask & set) ? nsec : UTIME_NOW;
+    return ts;
+}
+
+static int size_set(int dfd, const char *last, uint64_t size)
+{
+    int fd = openat(dfd, last, O_WRONLY | O_NOFOLLOW);
+    int ret = fd >= 0 ? ftruncate(fd, size) : -1;
+    if (fd >= 0)
+        close(fd);
+    return ret;
+}
+
+static int fs_setattr_at(int dfd, const char *last, uint32_t mask,
+                         uint32_t mode, uint32_t uid, uint32_t gid,
+                         uint64_t size, uint64_t atime_sec,
+                         uint64_t atime_nsec, uint64_t mtime_sec,
+                         uint64_t mtime_nsec)
+{
+    uint32_t touched = P9_SETATTR_UID | P9_SETATTR_GID | P9_SETATTR_MODE |
+                       P9_SETATTR_SIZE | P9_SETATTR_ATIME | P9_SETATTR_MTIME;
+    struct timespec ts[2];
+    int ret = 0;
+    ts[0] = time_of(mask, P9_SETATTR_ATIME, P9_SETATTR_ATIME_SET, atime_sec,
+                    atime_nsec);
+    ts[1] = time_of(mask, P9_SETATTR_MTIME, P9_SETATTR_MTIME_SET, mtime_sec,
+                    mtime_nsec);
+    if (mask & (P9_SETATTR_UID | P9_SETATTR_GID))
+        ret = fchownat(dfd, last, (mask & P9_SETATTR_UID) ? uid : -1,
+                       (mask & P9_SETATTR_GID) ? gid : -1,
+                       AT_SYMLINK_NOFOLLOW);
     /* must be done after uid change for suid */
-    if (mask & P9_SETATTR_MODE) {
-        if (chmod(f->path, mode) < 0)
-            return -errno_to_p9(errno);
-        ctime_updated = TRUE;
-    }
-    if (mask & P9_SETATTR_SIZE) {
-        if (truncate(f->path, size) < 0)
-            return -errno_to_p9(errno);
-        ctime_updated = TRUE;
-    }
-    if (mask & (P9_SETATTR_ATIME | P9_SETATTR_MTIME)) {
-        struct timespec ts[2];
-        if (mask & P9_SETATTR_ATIME) {
-            if (mask & P9_SETATTR_ATIME_SET) {
-                ts[0].tv_sec = atime_sec;
-                ts[0].tv_nsec = atime_nsec;
-            } else {
-                ts[0].tv_sec = 0;
-                ts[0].tv_nsec = UTIME_NOW;
-            }
-        } else {
-            ts[0].tv_sec = 0;
-            ts[0].tv_nsec = UTIME_OMIT;
-        }
-        if (mask & P9_SETATTR_MTIME) {
-            if (mask & P9_SETATTR_MTIME_SET) {
-                ts[1].tv_sec = mtime_sec;
-                ts[1].tv_nsec = mtime_nsec;
-            } else {
-                ts[1].tv_sec = 0;
-                ts[1].tv_nsec = UTIME_NOW;
-            }
-        } else {
-            ts[1].tv_sec = 0;
-            ts[1].tv_nsec = UTIME_OMIT;
-        }
-        if (utimensat(AT_FDCWD, f->path, ts, AT_SYMLINK_NOFOLLOW) < 0)
-            return -errno_to_p9(errno);
-        ctime_updated = TRUE;
-    }
-    if ((mask & P9_SETATTR_CTIME) && !ctime_updated) {
-        if (lchown(f->path, -1, -1) < 0)
-            return -errno_to_p9(errno);
-    }
-    return 0;
+    if (ret == 0 && (mask & P9_SETATTR_MODE))
+        ret = fchmodat(dfd, last, mode, AT_SYMLINK_NOFOLLOW);
+    if (ret == 0 && (mask & P9_SETATTR_SIZE))
+        ret = size_set(dfd, last, size);
+    if (ret == 0 && (mask & (P9_SETATTR_ATIME | P9_SETATTR_MTIME)))
+        ret = utimensat(dfd, last, ts, AT_SYMLINK_NOFOLLOW);
+    if (ret == 0 && (mask & P9_SETATTR_CTIME) && !(mask & touched))
+        ret = fchownat(dfd, last, -1, -1, AT_SYMLINK_NOFOLLOW);
+    return ret == 0 ? 0 : -errno_to_p9(errno);
 }
 
 static int fs_link(FSDevice *fs, FSFile *df, FSFile *f, const char *name)
 {
-    char *path;
-    
-    path = compose_path(df->path, name);
-    if (link(f->path, path) < 0) {
-        free(path);
-        return -errno_to_p9(errno);
-    }
-    free(path);
-    return 0;
+    const char *last;
+    int sfd = f->path[0] ? parent_opened(fs, f->path, &last) : -1;
+    int dfd = name_valid(name) ? dir_opened(fs, df->path) : -1;
+    int ret = sfd >= 0 && dfd >= 0 && linkat(sfd, last, dfd, name, 0) == 0 ?
+              0 : -errno_to_p9(errno ? errno : EPERM);
+    if (sfd >= 0)
+        close(sfd);
+    if (dfd >= 0)
+        close(dfd);
+    return ret;
 }
 
 static int fs_symlink(FSDevice *fs, FSQID *qid,
                       FSFile *f, const char *name, const char *symgt, uint32_t gid)
 {
-    char *path;
     struct stat st;
-    
-    path = compose_path(f->path, name);
-    if (symlink(symgt, path) < 0) {
-        free(path);
-        return -errno_to_p9(errno);
-    }
-    if (lstat(path, &st) != 0) {
-        free(path);
-        return -errno_to_p9(errno);
-    }
-    free(path);
-    stat_to_qid(qid, &st);
-    return 0;
+    int dfd = name_valid(name) ? dir_opened(fs, f->path) : -1;
+    int ret = dfd >= 0 && symlinkat(symgt, dfd, name) == 0 &&
+              fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 ?
+              0 : -errno_to_p9(name_valid(name) ? errno : EPERM);
+    if (dfd >= 0)
+        close(dfd);
+    if (ret == 0)
+        stat_to_qid(qid, &st);
+    return ret;
 }
 
 static int fs_mknod(FSDevice *fs, FSQID *qid,
              FSFile *f, const char *name, uint32_t mode, uint32_t major,
              uint32_t minor, uint32_t gid)
 {
-    char *path;
     struct stat st;
-    
-    path = compose_path(f->path, name);
-    if (mknod(path, mode, makedev(major, minor)) < 0) {
-        free(path);
-        return -errno_to_p9(errno);
-    }
-    if (lstat(path, &st) != 0) {
-        free(path);
-        return -errno_to_p9(errno);
-    }
-    free(path);
-    stat_to_qid(qid, &st);
-    return 0;
+    int dfd = name_valid(name) ? dir_opened(fs, f->path) : -1;
+    int ret = dfd >= 0 && mknodat(dfd, name, mode, makedev(major, minor)) == 0 &&
+              fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 ?
+              0 : -errno_to_p9(name_valid(name) ? errno : EPERM);
+    if (dfd >= 0)
+        close(dfd);
+    if (ret == 0)
+        stat_to_qid(qid, &st);
+    return ret;
 }
 
 static int fs_readlink(FSDevice *fs, char *buf, int buf_size, FSFile *f)
 {
-    int ret;
-    ret = readlink(f->path, buf, buf_size - 1);
-    if (ret < 0)
-        return -errno_to_p9(errno);
-    buf[ret] = '\0';
-    return 0;
+    const char *last;
+    int dfd = f->path[0] ? parent_opened(fs, f->path, &last) : -1;
+    int n = dfd >= 0 ? readlinkat(dfd, last, buf, buf_size - 1) : -1;
+    if (dfd >= 0)
+        close(dfd);
+    if (n >= 0)
+        buf[n] = '\0';
+    return n >= 0 ? 0 : -errno_to_p9(errno ? errno : EINVAL);
 }
 
 static int fs_renameat(FSDevice *fs, FSFile *f, const char *name, 
                 FSFile *new_f, const char *new_name)
 {
-    char *path, *new_path;
-    int ret;
-
-    path = compose_path(f->path, name);
-    new_path = compose_path(new_f->path, new_name);
-    ret = rename(path, new_path);
-    free(path);
-    free(new_path);
-    if (ret < 0)
-        return -errno_to_p9(errno);
-    return 0;
+    int valid = name_valid(name) && name_valid(new_name);
+    int sfd = valid ? dir_opened(fs, f->path) : -1;
+    int dfd = valid ? dir_opened(fs, new_f->path) : -1;
+    int ret = sfd >= 0 && dfd >= 0 && renameat(sfd, name, dfd, new_name) == 0 ?
+              0 : -errno_to_p9(valid ? errno : EPERM);
+    if (sfd >= 0)
+        close(sfd);
+    if (dfd >= 0)
+        close(dfd);
+    return ret;
 }
 
 static int fs_unlinkat(FSDevice *fs, FSFile *f, const char *name)
 {
-    char *path;
-    int ret;
-
-    path = compose_path(f->path, name);
-    ret = remove(path);
-    free(path);
-    if (ret < 0)
-        return -errno_to_p9(errno);
-    return 0;
-    
+    int dfd = name_valid(name) ? dir_opened(fs, f->path) : -1;
+    int ret = dfd >= 0 ? unlinkat(dfd, name, 0) : -1;
+    if (ret < 0 && dfd >= 0 && (errno == EPERM || errno == EISDIR))
+        ret = unlinkat(dfd, name, AT_REMOVEDIR);
+    ret = ret == 0 ? 0 : -errno_to_p9(name_valid(name) ? errno : EPERM);
+    if (dfd >= 0)
+        close(dfd);
+    return ret;
 }
 
 static int fs_lock(FSDevice *fs, FSFile *f, const FSLock *lock)
@@ -618,42 +707,47 @@ static void fs_disk_end(FSDevice *fs1)
 {
     FSDeviceDisk *fs = (FSDeviceDisk *)fs1;
     free(fs->root_path);
+    if (fs->root_fd >= 0)
+        close(fs->root_fd);
+}
+
+void fs_disk_set_walled(FSDevice *fs1, int walled)
+{
+    ((FSDeviceDisk *)fs1)->nofollow = walled ? O_NOFOLLOW : 0;
 }
 
 FSDevice *fs_disk_init(const char *root_path)
 {
-    FSDeviceDisk *fs;
-    struct stat st;
+    int root_fd = open(root_path, O_RDONLY | O_DIRECTORY);
+    FSDeviceDisk *fs = root_fd >= 0 ? mallocz(sizeof(*fs)) : NULL;
 
-    lstat(root_path, &st);
-    if (!S_ISDIR(st.st_mode))
-        return NULL;
+    if (fs) {
+        fs->root_fd = root_fd;
+        fs->nofollow = O_NOFOLLOW;
 
-    fs = mallocz(sizeof(*fs));
-
-    fs->common.fs_end = fs_disk_end;
-    fs->common.fs_delete = fs_delete;
-    fs->common.fs_statfs = fs_statfs;
-    fs->common.fs_attach = fs_attach;
-    fs->common.fs_walk = fs_walk;
-    fs->common.fs_mkdir = fs_mkdir;
-    fs->common.fs_open = fs_open;
-    fs->common.fs_create = fs_create;
-    fs->common.fs_stat = fs_stat;
-    fs->common.fs_setattr = fs_setattr;
-    fs->common.fs_close = fs_close;
-    fs->common.fs_readdir = fs_readdir;
-    fs->common.fs_read = fs_read;
-    fs->common.fs_write = fs_write;
-    fs->common.fs_link = fs_link;
-    fs->common.fs_symlink = fs_symlink;
-    fs->common.fs_mknod = fs_mknod;
-    fs->common.fs_readlink = fs_readlink;
-    fs->common.fs_renameat = fs_renameat;
-    fs->common.fs_unlinkat = fs_unlinkat;
-    fs->common.fs_lock = fs_lock;
-    fs->common.fs_getlock = fs_getlock;
-    
-    fs->root_path = strdup(root_path);
+        fs->common.fs_end = fs_disk_end;
+        fs->common.fs_delete = fs_delete;
+        fs->common.fs_statfs = fs_statfs;
+        fs->common.fs_attach = fs_attach;
+        fs->common.fs_walk = fs_walk;
+        fs->common.fs_mkdir = fs_mkdir;
+        fs->common.fs_open = fs_open;
+        fs->common.fs_create = fs_create;
+        fs->common.fs_stat = fs_stat;
+        fs->common.fs_setattr = fs_setattr;
+        fs->common.fs_close = fs_close;
+        fs->common.fs_readdir = fs_readdir;
+        fs->common.fs_read = fs_read;
+        fs->common.fs_write = fs_write;
+        fs->common.fs_link = fs_link;
+        fs->common.fs_symlink = fs_symlink;
+        fs->common.fs_mknod = fs_mknod;
+        fs->common.fs_readlink = fs_readlink;
+        fs->common.fs_renameat = fs_renameat;
+        fs->common.fs_unlinkat = fs_unlinkat;
+        fs->common.fs_lock = fs_lock;
+        fs->common.fs_getlock = fs_getlock;
+        fs->root_path = strdup(root_path);
+    }
     return (FSDevice *)fs;
 }

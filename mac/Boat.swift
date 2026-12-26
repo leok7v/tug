@@ -193,6 +193,8 @@ final class TugEngine: Session, @unchecked Sendable {
     private var thread: Thread?
     private let finished = DispatchSemaphore(value: 0) // signaled when tug_run returns
     private var didShutdown = false
+    private let feeder = DispatchQueue(label: "tug.input")
+    private var feedStopped = false
     private var diskPath: UnsafeMutablePointer<CChar>?
     private let cmdline = strdup("console=hvc0 virtio_net.napi_tx=false" + Knobs.beat)
     private let onOutput: @Sendable ([UInt8]) -> Void
@@ -224,6 +226,7 @@ final class TugEngine: Session, @unchecked Sendable {
         }
         var settings = tug_settings()
         settings.ram_mb = 512
+        settings.open   = 1
         settings.bios   = UnsafePointer(bios.baseAddress);   settings.bios_len   = Int32(bios.count)
         settings.kernel = UnsafePointer(kernel.baseAddress); settings.kernel_len = Int32(kernel.count)
         settings.initrd = UnsafePointer(initrd.baseAddress); settings.initrd_len = Int32(initrd.count)
@@ -270,19 +273,31 @@ final class TugEngine: Session, @unchecked Sendable {
 
     func input(_ bytes: [UInt8]) {
         if let h = handle, !bytes.isEmpty {
-            bytes.withUnsafeBufferPointer { buffer in
-                tug_input(h, buffer.baseAddress, Int32(buffer.count))
+            feeder.async { [weak self] in self?.fed(h, bytes) }
+        }
+    }
+
+    private func fed(_ h: OpaquePointer, _ bytes: [UInt8]) {
+        var offset = 0
+        while offset < bytes.count && !feedStopped {
+            let took = bytes.withUnsafeBufferPointer { buffer in
+                Int(tug_input(h, buffer.baseAddress! + offset,
+                              Int32(buffer.count - offset)))
             }
+            offset += took
+            if took == 0 { usleep(5_000) }
         }
     }
 
     func shutdown(timeout: TimeInterval = 6) {
         if let h = handle, !didShutdown {
             didShutdown = true
-            input(Array("poweroff -f\n".utf8))
+            tug_power_button(h)
             let ended = finished.wait(timeout: .now() + timeout) == .success ||
                         stopEnded(h)
             if ended {
+                feedStopped = true
+                feeder.sync {}
                 tug_free(h)
                 handle = nil
                 free(diskPath)

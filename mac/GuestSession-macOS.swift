@@ -127,7 +127,9 @@ final class GuestSession: NSObject, Session, VZVirtualMachineDelegate, @unchecke
     func shutdown(timeout: TimeInterval) {
         if !didShutdown {
             didShutdown = true
-            input(Array("poweroff -f\n".utf8))
+            q.sync {
+                if let vm, vm.canRequestStop { try? vm.requestStop() }
+            }
             if stopped.wait(timeout: .now() + timeout) == .timedOut {
                 q.sync { vm?.stop { _ in } }
                 _ = stopped.wait(timeout: .now() + 2)

@@ -65,16 +65,20 @@ the TinyEMU core **programmatically** — no JSON config, no SDL/x86/net — loa
 bios/kernel/initrd into memory and wiring the guest console to host stdio. This is
 the embeddable "kernel in a box" core for the iOS/Android path.
 
-Measured booting our 6.1 kernel + toybox initramfs to userspace (`./tug -b …`):
+Measured booting our 7.3.8 kernel + a toybox initramfs whose init prints a
+marker and powers off (`./tug -b …`, wall time = whole process, start to exit):
 
-| guest RAM | peak RSS | boot wall-time |
-|----------:|---------:|---------------:|
-| 32 MiB    | 38.5 MiB | 0.15 s |
-| 64 MiB    | 70.5 MiB | 0.15 s |
-| 128 MiB   | 134.5 MiB| 0.16 s |
+| guest RAM | peak RSS (7.3.8) | peak RSS (6.1.176) | wall-time (both) |
+|----------:|-----------------:|-------------------:|-----------------:|
+| 32 MiB    | 41.9 MiB         | 40.7 MiB           | 0.31 s |
+| 64 MiB    | 73.9 MiB         | 72.7 MiB           | 0.31 s |
+| 128 MiB   | 137.9 MiB        | 136.7 MiB          | 0.31 s |
 
-→ **~6.5 MiB fixed emulator overhead** (RSS = guest RAM + 6.5), boots in as little
-as **32 MiB**, sub-0.2 s to userspace. A full modern Linux sandbox in ~38 MiB.
+→ **~10 MiB fixed overhead** (RSS = guest RAM + ~10), boots in as little as
+**32 MiB**, ~0.3 s from launch to power-off. 7.3.8 costs 1.2 MiB more RSS than
+6.1 and no measurable time. Conditions: 2026-12-12, Apple M5 Max, `-O2` build,
+4 interleaved rounds with a 5 s idle before each boot; the wall times of all 24
+boots fall within 0.303-0.315 s. One other process used ~44% of one core.
 
 `make embed` goes one step further: it `.incbin`s the bios + kernel + an
 interactive rootfs into the binary, producing **`./tug-embedded`** — a single
@@ -100,12 +104,19 @@ make boot6                # boots our kernel to a toybox shell
 # leave with:  poweroff -f   (clean) — or Ctrl-a x to kill the emulator
 ```
 
+**Two modes.** `tug` runs code a model wrote, so the default is the **safe**
+mode: no network device at all, no TCP forwards, and the shared folder (`-S`) is
+a wall that `..`, links and renames cannot leave. **`-o`** asks for the **open**
+mode, for a person at the keyboard: the slirp NAT, `apk`, `-L` forwards and the
+host's loopback through `10.0.2.2`. The examples below that need the network
+carry `-o`.
+
 **The standalone orchestrator (`./tug`)** — same guest, driven by our own binary
 instead of `temu`. Run `make boot6` once first (it leaves an interactive rootfs at
 `vendors/diskimage/tug6.cpio.gz`), then:
 ```sh
 make orchestrator
-./tug -a "console=hvc0 virtio_net.napi_tx=false" \
+./tug -o -a "console=hvc0 virtio_net.napi_tx=false" \
       vendors/diskimage/bbl64.bin \
       vendors/diskimage/Image-c2w \
       vendors/diskimage/tug6.cpio.gz
@@ -115,7 +126,8 @@ make orchestrator
 **Self-contained binary — nothing external:**
 ```sh
 make embed                # -> ./tug-embedded (~8 MB, payload baked in)
-./tug-embedded            # boots our Linux to a shell, from anywhere, no args
+./tug-embedded            # boots our Linux to a shell, safe mode, no network
+./tug-embedded -o         # the same with the network (open mode)
 ```
 
 ### Phase 4 — persistent Alpine userland with `apk` ✅
@@ -152,7 +164,8 @@ installs and survives a reboot.
 Self-contained apk binary (Alpine seed baked in):
 ```sh
 make embed-apk            # -> ./tug-embedded-apk (Alpine seed + apk-init inside)
-make disk && ./tug-embedded-apk   # auto-attaches ./tug-data.img (or $TUG_DISK / -d)
+make disk && ./tug-embedded-apk -o  # auto-attaches ./tug-data.img (or $TUG_DISK / -d);
+                                    #   -o for the network that apk needs
 ```
 
 The disk attaches via `./tug -d tug-data.img …` for the plain orchestrator, or is
@@ -176,9 +189,7 @@ vendors/            every other download + extracted source + build (gitignored)
 
 ## Next
 
-- Phase 2 cont.: trim the orchestrator's linked objects (drop 9p/fs, simplefb)
-  for a minimal iOS build; embed the payload; stand up iOS/Android targets.
-- Phase 3 (now that we have a baseline — ~6.5 MiB overhead, 0.15 s boot):
-  direct-threaded interpreter, Mach-exception MMU, register pinning, AOT
-  (see `PLAN.md` §3).
-- tcc in-guest self-linking (needs a tcc-friendly libc).
+- An Android target. The iOS app runs on device, and the 9p share stays.
+- Phase 3, from the baseline of about 6.5 MiB overhead and a 0.31 s boot:
+  a direct-threaded interpreter, register pinning and AOT, and a
+  Mach-exception MMU where the host permits one (see `PLAN.md` §3).

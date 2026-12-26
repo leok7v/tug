@@ -120,7 +120,7 @@ GNUENV  :=
 MKE2FS  := mke2fs
 endif
 
-.PHONY: aarch64-toolchain kernel-arm64 alpine-arm64 initrd-arm64 disk-arm64 arm64 \
+.PHONY: test-engine aarch64-toolchain kernel-arm64 alpine-arm64 initrd-arm64 disk-arm64 arm64 \
         help deps vendors build gate gate-terminal \
         toolchain headers rootfs boot6 orchestrator embed bash curl busyboxvi kernel \
         alpine disk disk-seeded apkboot embed-apk \
@@ -258,9 +258,20 @@ $(TUG_BIN): $(TUG_SRC) $(TUG_HDR) $(TEMU)
 	  `ls $(TINYEMU_DIR)/*.o | grep -v '/temu\.o$$'` $(TINYEMU_DIR)/slirp/*.o $(TEMU_LIBS) -o $@
 	@echo "built orchestrator: $@  (./tug -b <bbl> <Image> [initrd] to benchmark)"
 
-gate: $(TUG_BIN) $(IMAGE_DIR)/$(CFG)
+TUG_TEST := .build/tug-test
+$(TUG_TEST): src/tug.c src/tug_test.c src/tug_fs_test.c src/tug_fs_test.h $(TUG_HDR) $(TEMU)
+	@mkdir -p .build
+	$(TEMU_CC) -I$(TINYEMU_DIR) -Isrc -O2 -g -DCONFIG_SLIRP -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE \
+	  -D_GNU_SOURCE -DCONFIG_RISCV_MAX_XLEN=64 src/tug.c src/tug_test.c src/tug_fs_test.c \
+	  `ls $(TINYEMU_DIR)/*.o | grep -v '/temu\.o$$'` $(TINYEMU_DIR)/slirp/*.o $(TEMU_LIBS) -o $@
+
+test-engine: $(TUG_TEST) $(IMAGE_DIR)/$(CFG)
+	@$(TUG_TEST) $(IMAGE_DIR)/bbl64.bin $(IMAGE_DIR)/kernel-riscv64.bin
+
+gate: $(TUG_BIN) $(TUG_TEST) $(IMAGE_DIR)/$(CFG)
 	@$(TEMU_CC) -I$(TINYEMU_DIR) -Isrc -DTUG_EMBEDDED -DCONFIG_SLIRP \
 	  -D_GNU_SOURCE -DCONFIG_RISCV_MAX_XLEN=64 -fsyntax-only $(TUG_SRC)
+	@$(TUG_TEST) $(IMAGE_DIR)/bbl64.bin $(IMAGE_DIR)/kernel-riscv64.bin
 	@sh scripts/gate.sh
 
 gate-terminal: $(TEMU)
@@ -316,7 +327,7 @@ $(EMBED_BIN): $(TUG_SRC) $(TUG_HDR) $(TEMU) $(INITRAMFS) config/tug-init $(BASH_
 # Self-contained apk build: like `embed`, but bakes the Alpine seed + apk-init.
 # Run `make disk` once, then ./tug-embedded-apk auto-attaches ./tug-data.img.
 embed-apk: $(EMBED_APK_BIN)
-$(EMBED_APK_BIN): $(TUG_SRC) $(TUG_HDR) $(TEMU) $(INITRAMFS) config/tug-apk-init config/tug-beat $(CURL_BIN) $(BUSYBOX_BIN) $(ALPINE_TGZ) $(BBL_BIN) $(KERNEL6)
+$(EMBED_APK_BIN): $(TUG_SRC) $(TUG_HDR) $(TEMU) $(INITRAMFS) config/tug-apk-init config/tug-beat config/tug-power $(CURL_BIN) $(BUSYBOX_BIN) $(ALPINE_TGZ) $(BBL_BIN) $(KERNEL6)
 	@mkdir -p generated
 	TUG_CURL="$(CURDIR)/$(CURL_BIN)" TUG_CACERT="$(CURDIR)/$(CACERT)" \
 	  TUG_BUSYBOX="$(CURDIR)/$(BUSYBOX_BIN)" TUG_ALPINE_SEED="$(CURDIR)/$(ALPINE_TGZ)" \
@@ -372,7 +383,7 @@ $(SEED_DISK): $(EMBED_APK_BIN)
 # MODE=test runs a self-checking init (mounts, seeds, apk update, poweroff).
 # Boots via the tug orchestrator ($(TUG_BIN)) so the test exercises tug.c's own
 # virtio-block backend (the shipping path), not stock temu's.
-apkboot: $(TUG_BIN) $(INITRAMFS) $(ALPINE_TGZ) $(DATA_DISK) config/tug-apk-init config/tug-beat
+apkboot: $(TUG_BIN) $(INITRAMFS) $(ALPINE_TGZ) $(DATA_DISK) config/tug-apk-init config/tug-beat config/tug-power
 	@TUG_CURL="$(CURDIR)/$(CURL_BIN)" TUG_CACERT="$(CURDIR)/$(CACERT)" \
 	  bash scripts/apkboot.sh "$(CURDIR)/$(TUG_BIN)" "$(CURDIR)/$(IMAGE_DIR)" \
 	  "$(CURDIR)/$(ROOTFS_DIR)/fs" "$(CURDIR)/config/tug-apk-init" \
@@ -411,7 +422,7 @@ $(KERNEL_ARM): $(AARCH64_CROSS)/bin/aarch64-linux-musl-gcc scripts/build-arm64-k
 
 # Alpine aarch64 apk initramfs (self-seeds /dev/vda + switch_root + essentials).
 initrd-arm64: $(INITRD_ARM)
-$(INITRD_ARM): scripts/build-arm64-initramfs.sh config/tug-apk-init config/tug-beat config/tug-winsize.c $(ALPINE_ARM_TGZ)
+$(INITRD_ARM): scripts/build-arm64-initramfs.sh config/tug-apk-init config/tug-beat config/tug-power config/tug-winsize.c $(ALPINE_ARM_TGZ)
 	bash scripts/build-arm64-initramfs.sh "$(CURDIR)/$(ALPINE_ARM_TGZ)"
 
 # Empty ext4 data disk packed sparse (the guest fills it on first boot).

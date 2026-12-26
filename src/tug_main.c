@@ -91,6 +91,7 @@ static void on_exited(void *ctx, int status)
 
 static volatile sig_atomic_t g_winch   = 1;   /* apply size at startup */
 static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_term    = 0;
 
 struct key_filter {
     int      escape;
@@ -108,6 +109,7 @@ static uint64_t now_ms(void)
 }
 
 static void on_winch(int sig) { (void)sig; g_winch = 1; }
+static void on_term(int sig) { (void)sig; g_term = 1; }
 
 static void apply_winsize(tug *t)
 {
@@ -176,6 +178,19 @@ static int stdin_read(int fd, uint8_t *in, int size)
     return ready && n <= 0 ? -1 : n;
 }
 
+static void input_fed(tug *t, const uint8_t *data, int len)
+{
+    int off = 0;
+    while (off < len && g_running) {
+        int took = tug_input(t, data + off, len - off);
+        off += took;
+        if (took == 0) {
+            struct timespec ts = { 0, 5 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+}
+
 static void *reader_thread(void *arg)
 {
     tug *t = arg;
@@ -185,6 +200,7 @@ static void *reader_thread(void *arg)
         uint8_t in[256], out[256];
         int n, i, j = 0;
         if (g_winch) { g_winch = 0; apply_winsize(t); }
+        if (g_term) { g_term = 0; tug_power_button(t); }
         n = stdin_read(fd, in, sizeof(in));
         if (n < 0) fd = -1;
         for (i = 0; i < n && !f.quit; i++)
@@ -194,7 +210,7 @@ static void *reader_thread(void *arg)
             g_running = 0;
             tug_stop(t);
         } else if (j > 0) {
-            tug_input(t, out, j);
+            input_fed(t, out, j);
         }
     }
     return NULL;
@@ -245,7 +261,7 @@ static void report_stats(void)
 }
 
 static const char *usage =
-    "usage: tug [-m MB] [-a cmdline] [-d disk.img] [-L hport:gport] [-S dir] [-b] [-c slices] bbl.bin Image [initrd]\n";
+    "usage: tug [-m MB] [-a cmdline] [-d disk.img] [-L hport:gport] [-S dir] [-b] [-c slices] [-o] bbl.bin Image [initrd]\n";
 
 static int forward_added(tug_settings *cfg, const char *arg)
 {
@@ -267,10 +283,11 @@ static int options_parsed(int argc, char **argv, tug_settings *cfg,
 {
     int valid = 1;
     int c;
-    while (valid && (c = getopt(argc, argv, "m:a:d:L:S:bc:")) != -1) {
+    while (valid && (c = getopt(argc, argv, "m:a:d:L:S:bc:o")) != -1) {
         switch (c) {
         case 'm': cfg->ram_mb = (int)strtoul(optarg, NULL, 0); break;
         case 'c': cfg->budget = strtoll(optarg, NULL, 0); break;
+        case 'o': cfg->open = 1; break;
         case 'a': cfg->cmdline = optarg; break;
         case 'd': *disk_arg = optarg; break;
         case 'S': cfg->share_dir = optarg; break;
@@ -353,6 +370,15 @@ static int payload_files_loaded(tug_settings *cfg, int nfiles, char **files)
     return cfg->bios && cfg->kernel && (nfiles < 3 || cfg->initrd);
 }
 
+static void payload_files_freed(tug_settings *cfg, int nfiles)
+{
+    if (nfiles > 0) {
+        free((void *)cfg->bios);
+        free((void *)cfg->kernel);
+        free((void *)cfg->initrd);
+    }
+}
+
 static int payload_ready(tug_settings *cfg, int nfiles, char **files)
 {
     int ready = nfiles == 0 && payload_embedded(cfg);
@@ -376,12 +402,30 @@ static const char *data_disk_path(const char *disk_arg, char *beside,
     return path;
 }
 
+static int person_confirmed(const char *dir)
+{
+    FILE *tty = fopen("/dev/tty", "r+");
+    char answer[16] = "";
+    if (tty) {
+        fprintf(tty, "tug: share %s, outside the working folder? [y/N] ",
+                dir);
+        fflush(tty);
+        if (!fgets(answer, sizeof(answer), tty)) {
+            answer[0] = '\0';
+        }
+        fclose(tty);
+    }
+    return answer[0] == 'y' || answer[0] == 'Y';
+}
+
 static void winch_watched(void)
 {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_winch;
     sigaction(SIGWINCH, &sa, NULL);
+    sa.sa_handler = on_term;
+    sigaction(SIGTERM, &sa, NULL);
 }
 
 static int guest_run(const tug_settings *cfg)
@@ -422,6 +466,9 @@ int main(int argc, char **argv)
     if (options_parsed(argc, argv, &cfg, &disk_arg) &&
         payload_ready(&cfg, argc - optind, argv + optind)) {
         cfg.disk_path = data_disk_path(disk_arg, beside, sizeof(beside));
+        cfg.share_confirmed = cfg.open && cfg.share_dir &&
+                              tug_share_larger(cfg.share_dir) &&
+                              person_confirmed(cfg.share_dir);
         if (cfg.share_dir)
             fprintf(stderr, "tug: sharing host dir %s as 9p (guest: mount -t 9p "
                     "-o trans=virtio tugshare /mnt/share)\n", cfg.share_dir);
@@ -430,5 +477,6 @@ int main(int argc, char **argv)
             fprintf(stderr, "\n[tug] budget of %lld slices spent, guest "
                     "stopped\n", cfg.budget);
     }
+    payload_files_freed(&cfg, argc - optind);
     return rc;
 }
